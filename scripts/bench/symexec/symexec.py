@@ -583,7 +583,8 @@ def explore_sym(code, widths, init_store, watch=None, invariants=None, depth=3, 
             else:
                 import invariants as invariants_mod  # local: invariants.py imports from this module
                 symbols, preds = invariants
-                checks = [(name, cond) for name, cond in invariants_mod.violations_at(p, symbols, preds)
+                checks = [(name, cond) for name, cond in invariants_mod.violations_at(
+                    p, symbols, preds, code_map=code_map, callee_storage=callee_storage, self_addr=self_addr)
                           if name not in found]
             for lab, cond in checks:
                 s_ = z3.Solver(); s_.set("timeout", 10000); s_.add(*p.cons); s_.add(cond)
