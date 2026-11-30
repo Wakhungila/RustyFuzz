@@ -290,7 +290,7 @@ impl FoundryInvariantSet {
     ) -> anyhow::Result<Option<FoundryInvariantViolation>> {
         static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n == 1 || n % 1000 == 0 {
+        if n == 1 || n.is_multiple_of(1000) {
             let vault_bal = db
                 .cache
                 .accounts

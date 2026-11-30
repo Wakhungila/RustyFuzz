@@ -58,6 +58,10 @@ use std::{
 };
 use uuid::Uuid;
 
+/// One AMM-probe read: the pool address, its pre-execution reserve snapshot, and its
+/// post-execution snapshot (`None` if the probe itself failed to read it).
+type AmmPoolReads = Vec<(Address, Vec<u8>, Option<Vec<u8>>)>;
+
 const DEFAULT_MUTATIONAL_STAGE_MAX_ITERATIONS: usize = 128;
 const MAX_SNAPSHOT_CORPUS_SIZE: usize = 4096;
 const MAX_WORKER_TERMINAL_BYTES: u64 = 1024 * 1024;
@@ -2225,7 +2229,7 @@ async fn run_fuzz_campaign_with_cancellation_inner(
 
                                 .collect();
                 if matches!(result.status, rustyfuzz_core::execution::ExecutionStatus::Success) && kinv_hit.is_none() {
-                    let reads_ref: &Vec<(Address, Vec<u8>, Option<Vec<u8>>)> = &reads;
+                    let reads_ref: &AmmPoolReads = &reads;
                     for (pool, pre, post) in reads_ref {
                         log::debug!(target: "rustyfuzz.trace", "amm pool={pool} pre={} post={:?}", alloy_primitives::hex::encode(pre), post.as_ref().map(alloy_primitives::hex::encode));
                         if let Some(post) = post {
@@ -2277,7 +2281,7 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                             }
                         });
                         lean_counter += 1;
-                        if novel || flagged || lean_counter % lean_sample_every == 0 {
+                        if novel || flagged || lean_counter.is_multiple_of(lean_sample_every) {
                             lean_rerun.set(true);
                         } else {
                             let testcase_provenance = testcase_metadata_store
@@ -3729,7 +3733,7 @@ async fn run_single_process_campaign(
                     rustyfuzz_core::execution::ExecutionStatus::Success
                 ) && kinv_hit.is_none()
                 {
-                    let reads_ref: &Vec<(Address, Vec<u8>, Option<Vec<u8>>)> = &reads;
+                    let reads_ref: &AmmPoolReads = &reads;
                     for (pool, pre, post) in reads_ref {
                         log::debug!(target: "rustyfuzz.trace", "amm pool={pool} pre={} post={:?}", alloy_primitives::hex::encode(pre), post.as_ref().map(alloy_primitives::hex::encode));
                         if let Some(post) = post {
@@ -3784,12 +3788,12 @@ async fn run_single_process_campaign(
                 }
             });
             lean_counter += 1;
-            if novel || flagged || lean_counter % lean_sample_every == 0 {
+            if novel || flagged || lean_counter.is_multiple_of(lean_sample_every) {
                 lean_rerun.set(true);
                 lean_stats.0 += novel as u64;
                 lean_stats.1 += flagged as u64;
             }
-            if lean_counter % 5000 == 0 {
+            if lean_counter.is_multiple_of(5000) {
                 log::info!(
                     "lean stats: execs={lean_counter} novel_reruns={} flagged_reruns={} concolic={:?}",
                     lean_stats.0,
@@ -4893,6 +4897,13 @@ impl HintPriorityCtx {
     }
 }
 
+// Not wired into any live call site yet (no caller currently scores concolic hints by distance
+// to the oracle's waypoints) — kept rather than deleted since it's a complete, self-contained
+// prioritization strategy for whoever picks that work back up. Not a clippy false positive: it
+// really is unreachable right now, and `branch_distance_priority`/`oracle_adjacent_pc` are only
+// "used" from within this function, so the same allow has to cover all three or dead-code
+// analysis just moves one level down.
+#[allow(dead_code)]
 fn concolic_hint_priority(
     hint: &ConcolicHint,
     waypoints: &[crate::common::types::Waypoint],
@@ -4909,6 +4920,9 @@ fn concolic_hint_priority(
     (priority, hint.tx_index, hint.calldata_offset, hint.pc)
 }
 
+// See the #[allow(dead_code)] note on `concolic_hint_priority` above: this is only reachable
+// through that still-unwired function.
+#[allow(dead_code)]
 fn branch_distance_priority(pc: usize, waypoints: &[crate::common::types::Waypoint]) -> u64 {
     waypoints
         .iter()
@@ -4939,6 +4953,9 @@ fn branch_distance_priority(pc: usize, waypoints: &[crate::common::types::Waypoi
         .min(10_000)
 }
 
+// See the #[allow(dead_code)] note on `concolic_hint_priority` above: this is only reachable
+// through that still-unwired function.
+#[allow(dead_code)]
 fn oracle_adjacent_pc(pc: usize, waypoints: &[crate::common::types::Waypoint]) -> bool {
     waypoints.iter().any(|waypoint| {
         let candidate = match waypoint {

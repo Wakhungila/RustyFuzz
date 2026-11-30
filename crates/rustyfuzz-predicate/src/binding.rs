@@ -183,7 +183,7 @@ pub fn extract_bits(word: &[u8; 32], offset_bits: u16, width_bits: u16) -> Optio
     if u32::from(offset_bits) + u32::from(width_bits) > u32::from(SLOT_BITS) {
         return None;
     }
-    if offset_bits % 8 == 0 && width_bits % 8 == 0 {
+    if offset_bits.is_multiple_of(8) && width_bits.is_multiple_of(8) {
         // Byte-aligned (the common case): copy the bytes instead of walking bits.
         let width = usize::from(width_bits / 8);
         let from = 32 - usize::from(offset_bits / 8) - width;

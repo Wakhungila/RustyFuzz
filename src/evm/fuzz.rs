@@ -1708,6 +1708,51 @@ fn align_abi_word(value: usize) -> usize {
     value.next_multiple_of(32)
 }
 
+/// Magnitudes worth feeding `uint` arguments: non-trivial storage words and
+/// balances found in `db`, deduplicated and thinned to at most `limit`
+/// values spread across the range.
+pub fn value_dictionary_from_state(
+    db: &revm::database::CacheDB<rustyfuzz_evm::fork_db::ForkDb>,
+    limit: usize,
+) -> Vec<U256> {
+    let ceiling = U256::from(1u8) << 128;
+    let mut values: Vec<U256> = Vec::new();
+    for account in db.cache.accounts.values() {
+        if account.info.balance > U256::ZERO && account.info.balance < ceiling {
+            values.push(account.info.balance);
+        }
+        for value in account.storage.values() {
+            if *value > U256::from(1u8) && *value < ceiling {
+                values.push(*value);
+            }
+        }
+    }
+    values.sort();
+    values.dedup();
+    if values.len() > limit && limit > 0 {
+        let step = values.len() as f64 / limit as f64;
+        values = (0..limit)
+            .map(|i| values[(i as f64 * step) as usize])
+            .collect();
+    }
+    values
+}
+
+/// Percentage knob read once per process (benchmark A/B runs flip these).
+fn env_pct(name: &'static str, default: usize) -> usize {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, usize>>> =
+        OnceLock::new();
+    let map = CACHE.get_or_init(Default::default);
+    let mut guard = map.lock().unwrap();
+    *guard.entry(name).or_insert_with(|| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2369,49 +2414,4 @@ mod tests {
             U256::from(10u128.pow(21))
         );
     }
-}
-
-/// Magnitudes worth feeding `uint` arguments: non-trivial storage words and
-/// balances found in `db`, deduplicated and thinned to at most `limit`
-/// values spread across the range.
-pub fn value_dictionary_from_state(
-    db: &revm::database::CacheDB<rustyfuzz_evm::fork_db::ForkDb>,
-    limit: usize,
-) -> Vec<U256> {
-    let ceiling = U256::from(1u8) << 128;
-    let mut values: Vec<U256> = Vec::new();
-    for account in db.cache.accounts.values() {
-        if account.info.balance > U256::ZERO && account.info.balance < ceiling {
-            values.push(account.info.balance);
-        }
-        for value in account.storage.values() {
-            if *value > U256::from(1u8) && *value < ceiling {
-                values.push(*value);
-            }
-        }
-    }
-    values.sort();
-    values.dedup();
-    if values.len() > limit && limit > 0 {
-        let step = values.len() as f64 / limit as f64;
-        values = (0..limit)
-            .map(|i| values[(i as f64 * step) as usize])
-            .collect();
-    }
-    values
-}
-
-/// Percentage knob read once per process (benchmark A/B runs flip these).
-fn env_pct(name: &'static str, default: usize) -> usize {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, usize>>> =
-        OnceLock::new();
-    let map = CACHE.get_or_init(Default::default);
-    let mut guard = map.lock().unwrap();
-    *guard.entry(name).or_insert_with(|| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default)
-    })
 }

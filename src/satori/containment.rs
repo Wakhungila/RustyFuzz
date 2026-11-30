@@ -109,10 +109,9 @@ impl ExternalContainment {
             #[cfg(target_os = "linux")]
             Self::Cgroup(cgroup) => cgroup.terminate(),
             #[cfg(target_os = "linux")]
-            Self::Bwrap(cgroup) => match cgroup {
-                Some(cgroup) => cgroup.terminate(),
-                None => Ok(()),
-            },
+            Self::Bwrap(Some(cgroup)) => cgroup.terminate(),
+            #[cfg(target_os = "linux")]
+            Self::Bwrap(None) => Ok(()),
             #[cfg(test)]
             Self::Launcher => Ok(()),
             // On a non-Linux, non-test build every real variant above is `cfg`-gated away, leaving

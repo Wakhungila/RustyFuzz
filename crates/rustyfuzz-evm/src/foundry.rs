@@ -442,6 +442,11 @@ pub struct CheatRun {
 /// `invariant_*` functions are evaluated after every fuzzed transaction without
 /// disturbing the sequence under test. The caller is funded for gas either way;
 /// when not committing, the cache entry is restored afterwards.
+// Eight parameters is over clippy's default threshold, but each one is a distinct piece of
+// real call context (db, block, caller, the three parts of the call itself, the target under
+// test, and the commit/dry-run switch) rather than a bundle of related config that could be
+// grouped into a struct without just relocating the long parameter list to a call site.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_with_cheatcodes(
     db: &mut CacheDB<ForkDb>,
     block_env: &BlockEnv,
