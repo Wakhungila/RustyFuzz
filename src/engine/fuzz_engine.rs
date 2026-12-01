@@ -683,6 +683,29 @@ fn path_identity(path: impl AsRef<Path>) -> String {
     sha256_digest(path.as_ref().to_string_lossy().as_bytes())
 }
 
+/// Logs a failed `persist_campaign_artifact`/`persist_root_replayed_artifact` call at the right
+/// level. Most of these failures ARE the fail-closed replay-verification gate working as intended:
+/// a candidate the live incremental checker flagged (often from a transient, not-yet-settled
+/// intra-sequence read) simply doesn't survive a clean re-execution from the original pristine
+/// state, so it's correctly discarded rather than persisted as a finding. That's routine and, under
+/// a tight search budget, can fire dozens of times per second -- logging it at `error!` reads as a
+/// cascade of real breakage when it's actually the safety net doing its job, so it's downgraded to
+/// `debug!` specifically for those two known rejection reasons. Anything else (I/O, serialization,
+/// a genuinely corrupt lineage) still logs at `error!` since those ARE real bugs worth surfacing.
+fn log_persist_failure(target_contract: Address, err: &anyhow::Error) {
+    let message = err.to_string();
+    if message.contains("did not reproduce from original state")
+        || message.contains("did not survive complete replay")
+    {
+        log::debug!(
+            "Discarded non-reproducing candidate artifact for target {target_contract} \
+             (fail-closed replay verification rejected it): {err:#}"
+        );
+    } else {
+        log::error!("Failed to persist campaign artifact for target {target_contract}: {err:#}");
+    }
+}
+
 fn optional_file_digest(path: Option<&str>) -> anyhow::Result<Option<String>> {
     let Some(path) = path else {
         return Ok(None);
@@ -2669,10 +2692,7 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                                     );
                                 }
                             }
-                            Err(err) => log::error!(
-                                "Failed to persist campaign artifact for target {}: {err:#}",
-                                target_contract
-                            ),
+                            Err(err) => log_persist_failure(target_contract, &err),
                         }
                     }
 
@@ -4136,10 +4156,7 @@ async fn run_single_process_campaign(
                         );
                     }
                 }
-                Err(err) => log::error!(
-                    "Failed to persist campaign artifact for target {}: {err:#}",
-                    target_contract
-                ),
+                Err(err) => log_persist_failure(target_contract, &err),
             }
         }
 
