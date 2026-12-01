@@ -102,6 +102,7 @@ fn snapshot_campaign_worker() {
         foundry_harness: None,
         mainnet_seed_bundle: None,
         seed_inputs_dir: None,
+        auto_symseed_budget_secs: None,
         in_memory_bytecode: Some(CODE.to_vec()),
         attacker_harness: false,
         fixture_path: None,

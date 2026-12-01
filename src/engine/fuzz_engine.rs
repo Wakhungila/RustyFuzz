@@ -473,6 +473,15 @@ pub struct Config {
     /// symbolic executor) added to the initial corpus. Only used when the
     /// campaign starts with an empty corpus.
     pub seed_inputs_dir: Option<String>,
+    /// When set (and `seed_inputs_dir` is not already given explicitly), and `fixture_path` +
+    /// `abi_path` are both present, automatically runs `scripts/bench/symexec/symseed.py`
+    /// (budgeted for this many wall-clock seconds) before the campaign starts and imports
+    /// whatever seed inputs it produces -- the same seeds a user would otherwise have to
+    /// generate by hand and pass via `seed_inputs_dir`. Best-effort: a missing `python3`, a
+    /// missing/unreachable script, a nonzero exit, or the budget running out all degrade to
+    /// "no auto-generated seeds" with a logged warning, never a campaign failure -- this stage
+    /// is a head start, not a dependency.
+    pub auto_symseed_budget_secs: Option<u64>,
     /// A bootstrapped Foundry project (`--foundry-project`): the state after the
     /// test contract's constructor and `setUp()` ran, plus the `invariant_*`
     /// functions to evaluate after every fuzzed transaction. Takes the place of
@@ -704,6 +713,145 @@ fn log_persist_failure(target_contract: Address, err: &anyhow::Error) {
     } else {
         log::error!("Failed to persist campaign artifact for target {target_contract}: {err:#}");
     }
+}
+
+/// Locates `scripts/bench/symexec/symseed.py` for the auto-symseed pre-fuzz stage.
+///
+/// Checked in order: an explicit `RUSTYFUZZ_SYMSEED_SCRIPT` override (for a deployment where the
+/// script lives somewhere other than a checked-out repo), the path relative to the current working
+/// directory (how every benchmark/CI invocation in this repo already runs -- cwd is the repo
+/// root), and finally the path relative to `CARGO_MANIFEST_DIR` baked in at build time (so `cargo
+/// run`/`cargo test` find it regardless of cwd). Returns `None` -- not an error -- if none exist;
+/// callers treat that exactly like any other reason this best-effort stage can't run.
+fn resolve_symseed_script() -> Option<std::path::PathBuf> {
+    if let Ok(over) = std::env::var("RUSTYFUZZ_SYMSEED_SCRIPT") {
+        let p = std::path::PathBuf::from(over);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let relative = std::path::Path::new("scripts/bench/symexec/symseed.py");
+    if relative.is_file() {
+        return Some(relative.to_path_buf());
+    }
+    let manifest_relative =
+        std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/bench/symexec/symseed.py"));
+    if manifest_relative.is_file() {
+        return Some(manifest_relative.to_path_buf());
+    }
+    None
+}
+
+/// Runs the auto-symseed pre-fuzz stage: best-effort, never fails the campaign.
+///
+/// Returns the temp directory holding whatever seed inputs `symseed.py` produced, or `None` if
+/// the stage didn't run or didn't produce anything (missing script/interpreter, nonzero exit,
+/// timeout, or an empty/unparseable output directory are all logged at `warn!` and treated the
+/// same as "no auto-generated seeds this run" -- the campaign proceeds exactly as it would if
+/// `auto_symseed_budget_secs` had never been set).
+async fn run_auto_symseed(config: &Config, budget_secs: u64) -> Option<std::path::PathBuf> {
+    let (Some(fixture), Some(abi)) = (config.fixture_path.as_deref(), config.abi_path.as_deref())
+    else {
+        log::debug!(
+            "auto-symseed enabled but no --fixture/--abi pair is set; skipping (needs both to \
+             know what to symbolically explore)"
+        );
+        return None;
+    };
+    let Some(script) = resolve_symseed_script() else {
+        log::warn!(
+            "auto-symseed enabled but scripts/bench/symexec/symseed.py was not found (checked \
+             RUSTYFUZZ_SYMSEED_SCRIPT, the current directory, and the build-time source tree); \
+             continuing without auto-generated seeds"
+        );
+        return None;
+    };
+    let out_dir = std::env::temp_dir().join(format!("rustyfuzz-auto-symseed-{}", Uuid::new_v4()));
+    if let Err(err) = std::fs::create_dir_all(&out_dir) {
+        log::warn!("auto-symseed: could not create output dir {out_dir:?}: {err:#}; skipping");
+        return None;
+    }
+    let mut command = tokio::process::Command::new("python3");
+    command
+        .arg(&script)
+        .arg("--fixture")
+        .arg(fixture)
+        .arg("--abi")
+        .arg(abi)
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--budget")
+        .arg(budget_secs.to_string())
+        .arg("--symbolic-depth")
+        .arg("2")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(invariants) = config.predicate_invariants.as_deref() {
+        command.arg("--invariants").arg(invariants);
+    }
+    log::info!(
+        "auto-symseed: running symseed.py (budget {budget_secs}s) against fixture={fixture} \
+         abi={abi} -> {out_dir:?}"
+    );
+    let spawned = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            log::warn!(
+                "auto-symseed: failed to spawn python3 ({err:#}); is python3 on PATH? \
+                 continuing without auto-generated seeds"
+            );
+            let _ = std::fs::remove_dir_all(&out_dir);
+            return None;
+        }
+    };
+    // A generous grace period over the script's own --budget: symseed.py is expected to respect
+    // its own budget internally, this is only a backstop against it hanging outright (e.g. z3
+    // itself wedging on a pathological query the script's own timeout doesn't cover).
+    let grace = std::time::Duration::from_secs(budget_secs.saturating_add(30));
+    let output = match tokio::time::timeout(grace, spawned.wait_with_output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) => {
+            log::warn!("auto-symseed: python3 process error ({err:#}); continuing without auto-generated seeds");
+            let _ = std::fs::remove_dir_all(&out_dir);
+            return None;
+        }
+        Err(_) => {
+            log::warn!(
+                "auto-symseed: symseed.py did not finish within its budget + {}s grace period; \
+                 continuing without auto-generated seeds",
+                30
+            );
+            let _ = std::fs::remove_dir_all(&out_dir);
+            return None;
+        }
+    };
+    if !output.status.success() {
+        log::warn!(
+            "auto-symseed: symseed.py exited with {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let _ = std::fs::remove_dir_all(&out_dir);
+        return None;
+    }
+    let has_seeds = std::fs::read_dir(&out_dir)
+        .map(|mut entries| entries.any(|e| e.is_ok()))
+        .unwrap_or(false);
+    if !has_seeds {
+        log::info!(
+            "auto-symseed: symseed.py ran successfully but found no violating/seed states within \
+             budget; continuing without auto-generated seeds. stdout: {}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+        let _ = std::fs::remove_dir_all(&out_dir);
+        return None;
+    }
+    log::info!(
+        "auto-symseed: symseed.py produced seed inputs in {out_dir:?}. stdout: {}",
+        String::from_utf8_lossy(&output.stdout).trim()
+    );
+    Some(out_dir)
 }
 
 fn optional_file_digest(path: Option<&str>) -> anyhow::Result<Option<String>> {
@@ -3257,7 +3405,22 @@ async fn run_single_process_campaign(
             }
         }
 
-        if let Some(dir) = &config.seed_inputs_dir {
+        // `seed_inputs_dir` explicitly given wins outright (the caller already did the symbolic
+        // seeding themselves, possibly with a bigger budget or different flags than the
+        // auto-stage would use); auto-symseed only runs to fill the gap when nothing was given.
+        let auto_symseed_dir = if config.seed_inputs_dir.is_none() {
+            match config.auto_symseed_budget_secs {
+                Some(budget) => run_auto_symseed(&config, budget).await,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let effective_seed_dir = config
+            .seed_inputs_dir
+            .clone()
+            .or_else(|| auto_symseed_dir.as_ref().map(|p| p.display().to_string()));
+        if let Some(dir) = &effective_seed_dir {
             let loaded = load_seed_inputs_dir(std::path::Path::new(dir))?;
             log::info!("Imported {} seed input(s) from `{}`", loaded.len(), dir);
             for input in loaded {
@@ -3266,6 +3429,9 @@ async fn run_single_process_campaign(
                 state.corpus_mut().add(Testcase::new(input))?;
                 inserted_seed_count += 1;
             }
+        }
+        if let Some(dir) = &auto_symseed_dir {
+            let _ = std::fs::remove_dir_all(dir);
         }
 
         if !hardened_seed_candidates.is_empty() {
@@ -6306,6 +6472,7 @@ mod tests {
             attacker_harness: false,
             fixture_path: None,
             seed_inputs_dir: None,
+            auto_symseed_budget_secs: None,
             foundry_bootstrap: None,
             compact_fork_state: false,
             cores: None,
@@ -6473,6 +6640,7 @@ mod tests {
             attacker_harness: false,
             fixture_path: None,
             seed_inputs_dir: None,
+            auto_symseed_budget_secs: None,
             foundry_bootstrap: None,
             compact_fork_state: false,
             cores: None,
@@ -6572,6 +6740,7 @@ mod tests {
             attacker_harness: false,
             fixture_path: None,
             seed_inputs_dir: None,
+            auto_symseed_budget_secs: None,
             foundry_bootstrap: None,
             compact_fork_state: false,
             cores: None,
@@ -6691,6 +6860,7 @@ mod tests {
             attacker_harness: false,
             fixture_path: None,
             seed_inputs_dir: None,
+            auto_symseed_budget_secs: None,
             foundry_bootstrap: None,
             compact_fork_state: false,
             cores: None,
@@ -6761,6 +6931,7 @@ mod tests {
             attacker_harness: false,
             fixture_path: None,
             seed_inputs_dir: None,
+            auto_symseed_budget_secs: None,
             foundry_bootstrap: None,
             compact_fork_state: false,
             cores: None,
@@ -6891,6 +7062,7 @@ mod tests {
             attacker_harness: false,
             fixture_path: None,
             seed_inputs_dir: None,
+            auto_symseed_budget_secs: None,
             foundry_bootstrap: None,
             compact_fork_state: false,
             cores: None,
@@ -7041,6 +7213,7 @@ mod tests {
             attacker_harness: false,
             fixture_path: None,
             seed_inputs_dir: None,
+            auto_symseed_budget_secs: None,
             foundry_bootstrap: None,
             compact_fork_state: false,
             cores: None,
@@ -7204,6 +7377,7 @@ mod tests {
             attacker_harness: false,
             fixture_path: None,
             seed_inputs_dir: None,
+            auto_symseed_budget_secs: None,
             foundry_bootstrap: None,
             compact_fork_state: false,
             cores: None,
@@ -7262,6 +7436,7 @@ mod tests {
             attacker_harness: false,
             fixture_path: None,
             seed_inputs_dir: None,
+            auto_symseed_budget_secs: None,
             foundry_bootstrap: None,
             compact_fork_state: false,
             cores: None,

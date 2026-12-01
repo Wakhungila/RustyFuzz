@@ -33,6 +33,7 @@ fn checkpoint_campaign_worker() {
         foundry_harness: None,
         mainnet_seed_bundle: None,
         seed_inputs_dir: None,
+        auto_symseed_budget_secs: None,
         // SSTORE(calldataload(0)); SLOAD; return the resulting word.
         in_memory_bytecode: Some(hex::decode("60003560005560005460005260206000f3").unwrap()),
         attacker_harness: false,

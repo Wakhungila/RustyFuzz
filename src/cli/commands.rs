@@ -104,6 +104,15 @@ pub enum Command {
         /// `scripts/bench/symexec`) added to the initial corpus.
         #[arg(long)]
         seed_inputs: Option<String>,
+        /// Automatically run `scripts/bench/symexec/symseed.py` (budgeted for this many
+        /// wall-clock seconds) before the campaign starts, importing whatever seed inputs it
+        /// produces -- the same thing `--seed-inputs` does, generated for you instead of by
+        /// hand. Only runs when both `--fixture` and `--abi` are set, and only when
+        /// `--seed-inputs` wasn't already given explicitly. Best-effort: any failure (no
+        /// python3, script missing, timeout, nonzero exit) just means no auto-generated seeds
+        /// this run, never a campaign failure.
+        #[arg(long)]
+        auto_symseed_budget_secs: Option<u64>,
         /// Foundry project root (the directory holding `out/` from `forge build`).
         /// The test contract is deployed in memory, its `setUp()` runs with
         /// Foundry cheatcodes, and its `invariant_*` functions are evaluated after
