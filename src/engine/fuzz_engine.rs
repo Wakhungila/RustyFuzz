@@ -734,8 +734,10 @@ fn resolve_symseed_script() -> Option<std::path::PathBuf> {
     if relative.is_file() {
         return Some(relative.to_path_buf());
     }
-    let manifest_relative =
-        std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/bench/symexec/symseed.py"));
+    let manifest_relative = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/scripts/bench/symexec/symseed.py"
+    ));
     if manifest_relative.is_file() {
         return Some(manifest_relative.to_path_buf());
     }
