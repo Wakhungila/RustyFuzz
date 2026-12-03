@@ -11,7 +11,8 @@ contract fixtures. Ordered instruction being worked through:
 
 1. Fix all CI failures (was 92 failing — **done**).
 2. Multi-contract entry-point / self-reentrancy work for the `known-read-only-reentrancy` fixture
-   (**partially done** — see below; turned out to already work in the real engine).
+   (**done** — see below; the real Rust engine already handled it, and the standalone Python
+   `symexec`/`symseed` tool now does too).
 3. Other named gaps: wiring symseed as an automatic pre-fuzz stage (**done**), multi-worker seed
    import, broader soundness auditing, closing the base-fuzzer search-quality/speed gap vs
    ItyFuzz, broadening oracle-pack coverage, Satori/Foundry/Slither integration, CI regression gate
@@ -35,6 +36,11 @@ contract fixtures. Ordered instruction being worked through:
 - **New capability shipped:** `--auto-symseed-budget-secs` CLI flag — the fuzzer can now run
   `symseed.py` itself before a campaign and auto-import whatever seeds it finds. Off by default
   (opt-in), fails open on any error.
+- **The Python `symexec`/`symseed` tool can now find `known-read-only-reentrancy`'s bug too**
+  (see §4 item 6) — same-address self-reentrancy dispatch, a `--entry` flag to explore from an
+  attacker contract instead of the fixture's own `target`, and a real (previously latent, now
+  fixed) bug in the `ADDRESS` opcode's modeling. Still not wired into any CI gate — groundwork,
+  not a gate change.
 
 ## 3. Files involved
 
@@ -45,8 +51,10 @@ contract fixtures. Ordered instruction being worked through:
 - `src/engine/checkpoint.rs`, `src/bin/benchmark.rs`, `src/satori/validation/rustyfuzz_runner.rs`,
   `tests/checkpoint_restart.rs`, `tests/end_to_end_smoke.rs`, `tests/snapshot_exploration.rs` —
   mechanical `Config` literal updates for the new field (plus earlier CI-fix-era bugs; see §4).
-- `scripts/bench/symexec/invariants.py`, `scripts/bench/symexec/symexec.py` — `return_value`-kind
-  invariant symbol support (real cross-contract STATICCALL dispatch for view-call invariants).
+- `scripts/bench/symexec/invariants.py`, `scripts/bench/symexec/symexec.py`,
+  `scripts/bench/symexec/symseed.py` — `return_value`-kind invariant symbol support (real
+  cross-contract STATICCALL dispatch for view-call invariants), and (this session) same-address
+  self-reentrancy dispatch, `--entry`/`--entry-abi`, invariant `owner`, and an `ADDRESS`-opcode fix.
 - `security/vulnerability-policy.json`, `scripts/validate_vulnerability_policy.py` — new fail-closed
   exception mechanism; one live exception recorded for `RUSTSEC-2026-0387` (crypto-bigint timing
   side channel, expires 2027-02-28).
@@ -89,9 +97,59 @@ contract fixtures. Ordered instruction being worked through:
    and imported into the corpus) and `known-read-only-reentrancy` (ran cleanly, found nothing as
    expected, degraded gracefully).
 5. Fixed one `cargo fmt` mismatch between the sandbox's toolchain and CI's pinned `1.97.1`.
+6. **Implemented same-address self-reentrancy dispatch in `scripts/bench/symexec/symexec.py`**
+   and used it to find `known-read-only-reentrancy`'s bug with the Python tool (previously
+   impossible — see the now-superseded §5 entry below, kept for context). Concretely:
+   - `Exec` gained an `ancestors: {addr -> Path}` / `ancestor_code: {addr -> bytecode}` chain,
+     accumulated through every nested `dispatch_call` (not just one hop), keyed by each open
+     frame's own address — so a callback landing on ANY still-open frame, however many real hops
+     deep, is recognized as genuine self-reentrancy rather than a fresh/havoced callee.
+   - `dispatch_call`, when the target matches a live ancestor, starts the nested execution from
+     that ancestor's own current (possibly mid-function, "stale") storage thread, and threads the
+     result back via a new `pending: {addr -> wlog}` mechanism that propagates up through every
+     dispatch level until it reaches the frame whose own address matches, where it's applied
+     directly (`Path` gained a `pend` field for this; see `step_until_fork`'s CALL/STATICCALL
+     case). This is what actually lets a reentrant callback's writes land on the right still-open
+     frame instead of being lost or applied to the wrong one.
+   - `symseed.py` gained `--entry`/`--entry-abi` to explore from an account OTHER than the
+     fixture's own `target` (needed here: the real entry point is the attacker contract's
+     `enterDeposit`/`enterWithdraw`, not the vault's own ABI) and `invariants.py`'s `Symbol`
+     gained an `owner` field so a `slot`/`mapping`/`return_value` symbol can name which account's
+     storage (or `balanceOf`-style argument) it's really about, defaulting to the old
+     single-target behavior when `--entry` isn't used.
+   - Found and fixed a real, independent, previously-latent bug while validating this: the
+     `ADDRESS` (`0x30`) opcode always returned a hardcoded placeholder constant instead of the
+     executing contract's real `self_addr`. Harmless as long as nothing's `address(this)`
+     mattered downstream (true for every fixture before this), but it silently misdirected the
+     vault's own `transferFrom(..., address(this), ...)` recipient during this investigation,
+     producing a convincing-looking but UNSOUND single-transaction "violation" that didn't
+     reproduce the fixture's real exploit shape — caught by manually re-deriving the final
+     storage by hand before trusting the finding (see the trail in this session's transcript).
+     Fixed to use `self_addr` when set, falling back to the old constant only when it isn't
+     (preserves every existing single-target caller's behavior exactly).
+   - Raised `explore_sym`'s real-dispatch depth cap default from 1 to 6 hops (purely enabling —
+     a deeper real dispatch is only attempted when `code_map`/`ancestors` actually supports it,
+     otherwise it still falls back to havoc exactly as before).
+   - Verified: `known-read-only-reentrancy` now found at symbolic depth 2 via a genuine
+     `enterDeposit` → `enterWithdraw` sequence (confirmed by hand — final storage shows the
+     vault's real token balance correctly tracked via the `ADDRESS` fix, and the ledger/balance
+     mismatch only appears after the real reentrant callback, not from a single call). Re-ran
+     both pre-existing demos (`benchmarks/symexec/vault`, still 2/2; `known-flashloan-price-
+     manipulation`, still 1/1) to confirm no regression from the depth-cap/ancestors/ADDRESS
+     changes.
+   - Command used:
+     ```
+     python3 scripts/bench/symexec/symseed.py \
+       --fixture benchmarks/historical/known_vulnerable/fixtures/known-read-only-reentrancy.json \
+       --abi benchmarks/historical/known_vulnerable/abi/ReentrantAttacker.abi.json \
+       --entry 0x3300000000000000000000000000000000000003 \
+       --entry-abi benchmarks/historical/known_vulnerable/abi/ReentrantAttacker.abi.json \
+       --invariants benchmarks/historical/known_vulnerable/known-read-only-reentrancy.invariants.json \
+       --out /tmp/symseed_out --symbolic-depth 3 --budget 120
+     ```
 
 All of the above is pushed to `prod-readiness-chains-foundry-attacker` and CI is green as of
-`dc7e834`.
+`dc7e834` (item 6 is a pure-Python change, no CI jobs touch this path either way).
 
 ## 5. What failed and why
 
@@ -102,15 +160,13 @@ All of the above is pushed to `prod-readiness-chains-foundry-attacker` and CI is
   empty `data` tail, which the mutator can produce but not reliably within 2000 execs/30s). A real
   fix would mean touching the core mutation engine's search efficiency, which risks broad side
   effects; I deliberately did not attempt a blind tuning change. Left as a documented, known gap.
-- **The Python `symexec`/`symseed` tool still cannot find `known-read-only-reentrancy`'s bug**, even
-  with `return_value` symbol support added. The exploit needs the token's `transfer()` call (during
-  `withdraw()`) to call back into the attacker contract, which then re-enters the vault *while the
-  vault's own outer dispatch is still in flight* — genuine same-address self-reentrancy.
-  `Exec.dispatch_call` only supports one real hop (`call_depth_cap=1`) and has no mechanism for a
-  nested call back into an address whose outer dispatch hasn't returned yet. This is a real,
-  unimplemented gap in the Python tool specifically (the real Rust fuzzing engine already handles
-  this fine via genuine EVM execution — confirmed by direct reproduction, 4/5 rediscovered
-  including this one).
+- **(Superseded this session — see §4 item 6.)** The Python `symexec`/`symseed` tool previously
+  could not find `known-read-only-reentrancy`'s bug even with `return_value` symbol support added,
+  because `Exec.dispatch_call` only supported one real hop and had no mechanism for a nested call
+  back into an address whose outer dispatch hadn't returned yet. This is now implemented
+  (self-reentrancy dispatch + `--entry`). The real Rust fuzzing engine never needed this — it
+  already handles the bug fine via genuine EVM execution (confirmed by direct reproduction, 4/5
+  rediscovered including this one) — so this was purely groundwork for the standalone Python tool.
 - Not a failure exactly, but worth flagging: the Python `symexec`/`symseed` tool is **not wired
   into any CI gate** — it's standalone R&D tooling exercised only via
   `benchmarks/symexec/vault/run.sh`. Improving it (return_value support, auto-symseed wiring) has
@@ -121,15 +177,9 @@ All of the above is pushed to `prod-readiness-chains-foundry-attacker` and CI is
 
 In the order the user already set, after a human merges PR #16:
 
-1. **Self-reentrancy dispatch in `scripts/bench/symexec/symexec.py`** — the literal remaining piece
-   of the original "multi-contract entry-point / self-reentrancy" task. Needs: (a) an alternate
-   top-level transaction entry point (the attacker contract, not just the fixture's `target`) with
-   storage-thread reconciliation across entry-point switches between transactions; (b) genuine
-   same-address self-reentrancy in `dispatch_call` (a nested dispatch into the SAME address as an
-   outer, not-yet-returned dispatch must read/write that outer dispatch's live, in-progress storage
-   thread). Lowest priority of the three originally discussed, since the real engine doesn't need it
-   — do this only if the Python research tool's capability genuinely matters to the user, not for
-   any gate.
+1. ~~Self-reentrancy dispatch in `scripts/bench/symexec/symexec.py`~~ — **done**, see §4 item 6.
+   The Python tool now finds `known-read-only-reentrancy`'s bug too (still not wired into any CI
+   gate — groundwork only, exactly as expected going in).
 2. **Close the base-fuzzer search-quality/speed gap vs ItyFuzz** — the concrete manifestation found
    this session is `known-flashloan-price-manipulation`'s narrow search target (correctly-shaped
    dynamic-bytes calldata + empty `data`). Needs profiling before changing anything (candidate

@@ -24,7 +24,7 @@ from symexec import BV, M, Exec, Path, k256, read_storage, register_known_hash
 
 class Symbol:
     __slots__ = ("name", "kind", "slot", "offset_bits", "width_bits", "keys", "call_target",
-                 "selector_bytes", "value_cache")
+                 "selector_bytes", "value_cache", "owner")
 
     def __init__(self, name, spec):
         self.name = name
@@ -32,6 +32,15 @@ class Symbol:
         self.offset_bits = spec.get("offset_bits", 0)
         self.width_bits = spec.get("width_bits", 256)
         self.keys = spec.get("keys", [])  # mapping: explicit enumerated keys, each a hex string
+        # owner: which account's storage a "slot"/"mapping" symbol lives in, when that differs from
+        # the contract symbolic execution is directly dispatching as its own entry point (e.g. the
+        # entry is an attacker contract and this symbol names the real VICTIM contract's own ledger).
+        # None (the default, and the only case before self-reentrancy support) means "the executing
+        # path's own storage" — read straight off `p`, exactly as before. Resolved against `p.other`
+        # (the same per-account storage bookkeeping real cross-contract dispatch already maintains)
+        # when set and different from the execution's own self_addr.
+        owner = spec.get("owner")
+        self.owner = int(owner, 16) if owner else None
         if self.kind == "return_value":
             # `slot` is overloaded here to carry the callee's 4-byte call selector, not a real
             # storage slot (there's nothing to parse for a cross-contract view call otherwise).
@@ -42,6 +51,17 @@ class Symbol:
             self.slot = int(spec["slot"], 16)
             self.call_target = None
             self.selector_bytes = None
+
+    def _storage_path(self, p, ctx):
+        """The Path whose .init/.wlog this symbol's slot/mapping reads should resolve against: `p`
+        itself (the default), or a lightweight read-only view over `p.other[owner]` when `owner` is
+        set and isn't the currently-executing contract's own address."""
+        if self.owner is None or self.owner == ctx.get("self_addr"):
+            return p
+        init, wlog = p.other.get(self.owner, ({}, []))
+        view = Path.__new__(Path)
+        view.init, view.wlog = init, wlog
+        return view
 
     def mapping_slot(self, key_hex):
         key_bytes = bytes.fromhex(key_hex[2:]).rjust(32, b"\0")[-32:]
@@ -55,14 +75,17 @@ class Symbol:
 
         `ctx`: {"code_map", "callee_storage", "self_addr"} — only consulted for a "return_value"
         symbol, to actually dispatch the cross-contract view call (see `_call_value`)."""
+        ctx = ctx or {}
         if self.kind == "mapping":
+            sp = self._storage_path(p, ctx)
             total = BV(0)
             for key_hex in self.keys:
-                total = total + read_storage(p, BV(self.mapping_slot(key_hex)))
+                total = total + read_storage(sp, BV(self.mapping_slot(key_hex)))
             return z3.simplify(total)
         if self.kind == "return_value":
-            return self._call_value(p, ctx or {})
-        raw = read_storage(p, BV(self.slot))
+            return self._call_value(p, ctx)
+        sp = self._storage_path(p, ctx)
+        raw = read_storage(sp, BV(self.slot))
         if self.offset_bits == 0 and self.width_bits == 256:
             return raw
         mask = BV((1 << self.width_bits) - 1)
@@ -70,11 +93,15 @@ class Symbol:
 
     def _call_value(self, p, ctx):
         """Evaluates a "return_value" symbol by actually dispatching a real STATICCALL into
-        `call_target`'s bytecode (selector = `self.selector_bytes`, sole argument = the executing
-        contract's own address — the natural shape for a `balanceOf(address)`-style view call that
-        reports what some other contract thinks THIS contract holds), the same real-dispatch
-        machinery `Exec.dispatch_call` uses for an in-execution CALL/STATICCALL, reused here because
-        the invariant is checked only after a transaction completes, not from inside a step.
+        `call_target`'s bytecode (selector = `self.selector_bytes`, sole argument = `self.owner` if
+        set, else the executing contract's own address — the natural shape for a
+        `balanceOf(address)`-style view call that reports what some other contract thinks that
+        account holds), the same real-dispatch machinery `Exec.dispatch_call` uses for an
+        in-execution CALL/STATICCALL, reused here because the invariant is checked only after a
+        transaction completes, not from inside a step. `owner` matters whenever the path being
+        checked isn't itself the account the balance question is about — e.g. `self_addr` is an
+        attacker contract used as the symbolic-exploration entry point (see symseed.py's --entry),
+        but the question is what some OTHER contract (`owner`, the real victim) holds.
 
         Falls back to a constant 0 (never raises) when the callee's bytecode isn't in this
         fixture, or every callee path reverted/gave up: an invariant built on a symbol that can
@@ -83,8 +110,9 @@ class Symbol:
         code_map = ctx.get("code_map") or {}
         callee_storage = ctx.get("callee_storage") or {}
         self_addr = ctx.get("self_addr")
+        arg_addr = self.owner if self.owner is not None else self_addr
         code = code_map.get(self.call_target)
-        if code is None or self_addr is None:
+        if code is None or self_addr is None or arg_addr is None:
             return BV(0)
         init0, wlog0 = p.other.get(self.call_target, (dict(callee_storage.get(self.call_target, {})), []))
         child = Path({})
@@ -95,7 +123,7 @@ class Symbol:
         # OTHER account's in-flight state, in case the callee itself dispatches further.
         child.other = {a: (d, list(w)) for a, (d, w) in p.other.items() if a != self.call_target}
         calldata = [z3.BitVecVal(b, 8) for b in self.selector_bytes] + \
-                   [z3.BitVecVal(b, 8) for b in self_addr.to_bytes(32, "big")]
+                   [z3.BitVecVal(b, 8) for b in arg_addr.to_bytes(32, "big")]
         callee_exec = Exec(code, [], b"", caller=self_addr, code_map=code_map, callee_storage=callee_storage,
                            self_addr=self.call_target, call_depth=0, call_depth_cap=1, calldata_bytes=calldata)
         value = BV(0)

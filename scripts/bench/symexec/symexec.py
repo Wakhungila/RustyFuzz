@@ -53,12 +53,19 @@ def disasm_jumpdests(code):
 
 class Path:
     __slots__ = ("pc", "stack", "mem", "init", "wlog", "cons", "steps", "giveup_reason", "calls", "rd", "nfresh",
-                 "other", "ret")
+                 "other", "ret", "pend")
 
     def __init__(self, store):
         self.pc, self.stack, self.mem, self.cons, self.steps = 0, [], {}, [], 0
         self.init, self.wlog, self.calls, self.rd, self.nfresh = dict(store), [], [], [], 0
         self.other, self.ret = {}, []  # other: {addr: (init_dict, wlog_list)} for dispatched callees
+        # pend: {addr -> wlog_list} — final storage writes for a LIVE ANCESTOR account (one whose own
+        # dispatch frame is still open further up the call stack, reached via self-reentrancy; see
+        # Exec.dispatch_call) that haven't yet been applied to that ancestor's own Path because this
+        # path hasn't unwound back to that frame. Resolved (and removed) at the matching frame's own
+        # CALL-handling site in step_until_fork; any remaining entries keep propagating up via this
+        # field on this path's own eventual outcome.
+        self.pend = {}
 
     def fork(self):
         p = Path.__new__(Path)
@@ -66,6 +73,7 @@ class Path:
         p.init, p.wlog, p.calls, p.rd, p.nfresh = self.init, list(self.wlog), list(self.calls), list(self.rd), self.nfresh
         p.other = {a: (d, list(w)) for a, (d, w) in self.other.items()}
         p.ret = list(self.ret)
+        p.pend = {a: list(w) for a, w in self.pend.items()}
         return p
 
     @property
@@ -102,7 +110,7 @@ def read_storage(p, k):
 class Exec:
     def __init__(self, code, calldata_words, selector, caller=int('13' * 20, 16), timeout_ms=3000, max_steps=200000,
                  calldata_bytes=None, code_map=None, callee_storage=None, self_addr=None, call_depth=0,
-                 call_depth_cap=1):
+                 call_depth_cap=1, ancestors=None, ancestor_code=None):
         self.code, self.jd = code, disasm_jumpdests(code)
         self.sel = selector
         self.W = calldata_words
@@ -119,6 +127,17 @@ class Exec:
         self.code_map, self.self_addr = code_map or {}, self_addr
         self.callee_storage = callee_storage or {}  # {addr: {slot: value}}, each callee's fixture-initial storage
         self.call_depth, self.call_depth_cap = call_depth, call_depth_cap
+        # ancestors: {addr -> Path} for every frame currently open further up the (synchronous,
+        # Python-call-stack-mirrored) dispatch chain, keyed by that frame's own address — including
+        # frames several real hops away (A calls B calls C calls back A: A is still an ancestor when
+        # C is executing). ancestor_code: {addr -> bytecode} for those same frames, since an ancestor
+        # account need not be (and for the chain's own entry point, by construction is not) in
+        # code_map, which only lists OTHER accounts. A dispatched CALL/STATICCALL whose target matches
+        # a live ancestor is genuine same-address self-reentrancy (dispatch_call branches on this),
+        # rather than a fresh/havoced callee — the nested execution reads and writes that ancestor's
+        # own, still-in-progress storage thread instead of a pristine snapshot.
+        self.ancestors = ancestors or {}
+        self.ancestor_code = ancestor_code or {}
 
     def dispatch_call(self, p, addr_c, data, osv, static):
         """Actually executes a known callee's bytecode for a CALL/STATICCALL whose target and 4-byte
@@ -127,9 +146,23 @@ class Exec:
         dicts — one per callee execution path that reached RETURN/REVERT/a bare STOP — for the caller
         to turn into sibling forks, the same way a JUMPI fork works. An empty list (every callee path
         gave up) tells the caller to fall back to havocing the whole call, so a callee this can't
-        fully handle never kills the parent path outright."""
-        callee_code = self.code_map[addr_c]
-        init0, wlog0 = p.other.get(addr_c, (dict(self.callee_storage.get(addr_c, {})), []))
+        fully handle never kills the parent path outright.
+
+        Self-reentrancy: when `addr_c` matches a LIVE ancestor (self.ancestors), the callee isn't a
+        fresh/3rd-party account — it's that same still-open frame being re-entered. The nested
+        execution starts from that ancestor's own current (possibly mid-function, "stale") storage
+        thread rather than a pristine snapshot, and its writes are threaded back up via `pending`
+        (see step_until_fork's CALL case) to land on that ancestor's own continuing Path once
+        execution unwinds back to it, instead of the normal `other`/`other_extra` bookkeeping used
+        for ordinary 3rd-party callees."""
+        self_reentrant = addr_c in self.ancestors
+        if self_reentrant:
+            anc = self.ancestors[addr_c]
+            callee_code = self.ancestor_code[addr_c]
+            init0, wlog0 = anc.init, list(anc.wlog)
+        else:
+            callee_code = self.code_map[addr_c]
+            init0, wlog0 = p.other.get(addr_c, (dict(self.callee_storage.get(addr_c, {})), []))
         child = Path({})
         child.init, child.wlog = init0, list(wlog0)
         child.cons, child.nfresh = list(p.cons), p.nfresh
@@ -139,10 +172,18 @@ class Exec:
         # state) — so a 2+-hop chain would silently fall back to each account's pristine initial
         # storage instead of its real current state.
         child.other = {a: (d, list(w)) for a, (d, w) in p.other.items() if a != addr_c}
+        child_ancestors = dict(self.ancestors)
+        child_ancestor_code = dict(self.ancestor_code)
+        if self.self_addr is not None:
+            # This frame itself becomes an ancestor for the callee (and anything IT calls), so a
+            # callback that lands back on THIS address — at any further depth — is recognized too.
+            child_ancestors[self.self_addr] = p
+            child_ancestor_code[self.self_addr] = self.code
         callee_exec = Exec(callee_code, [], b"", caller=(self.self_addr if self.self_addr is not None else self.caller),
                             timeout_ms=self.timeout, max_steps=self.max_steps, calldata_bytes=data,
                             code_map=self.code_map, callee_storage=self.callee_storage, self_addr=addr_c,
-                            call_depth=self.call_depth + 1, call_depth_cap=self.call_depth_cap)
+                            call_depth=self.call_depth + 1, call_depth_cap=self.call_depth_cap,
+                            ancestors=child_ancestors, ancestor_code=child_ancestor_code)
         outcomes = []
         for sub_p, res in callee_exec.run({}, base=child):
             # STATICCALL forbids the callee from writing its own storage; the real EVM reverts the
@@ -154,15 +195,34 @@ class Exec:
             # none; a successful return/stop keeps them (minus addr_c itself, already in other_entry).
             no_extra = {}
             extra = {a: v for a, v in sub_p.other.items() if a != addr_c}
+            # pending: writes destined for a live ancestor OTHER than addr_c itself (reached by some
+            # deeper self-reentrant hop inside this callee), still waiting to reach their own frame —
+            # carried forward regardless of how addr_c's own call resolves, UNLESS this whole call
+            # reverted (reverts undo everything, pending writes included, same as other_extra).
+            def other_entry_and_pending(ok_outcome):
+                if self_reentrant:
+                    oe = (init0, wlog0)  # unused when self_reentrant; pending carries the real result
+                else:
+                    oe = (sub_p.init, sub_p.wlog) if ok_outcome else (init0, wlog0)
+                if not ok_outcome:
+                    return oe, {}
+                pend = {a: list(w) for a, w in sub_p.pend.items() if a != addr_c}
+                if self_reentrant:
+                    pend[addr_c] = sub_p.wlog
+                return oe, pend
             if static and wrote:
-                outcomes.append(dict(ok=BV(0), ret=[], cons=sub_p.cons, other_entry=(init0, wlog0), other_extra=no_extra))
+                oe, pend = other_entry_and_pending(False)
+                outcomes.append(dict(ok=BV(0), ret=[], cons=sub_p.cons, other_entry=oe, other_extra=no_extra, pending=pend))
             elif res == "return":
-                outcomes.append(dict(ok=BV(1), ret=sub_p.ret, cons=sub_p.cons, other_entry=(sub_p.init, sub_p.wlog), other_extra=extra))
+                oe, pend = other_entry_and_pending(True)
+                outcomes.append(dict(ok=BV(1), ret=sub_p.ret, cons=sub_p.cons, other_entry=oe, other_extra=extra, pending=pend))
             elif res == "revert":
-                outcomes.append(dict(ok=BV(0), ret=[], cons=sub_p.cons, other_entry=(init0, wlog0), other_extra=no_extra))
+                oe, pend = other_entry_and_pending(False)
+                outcomes.append(dict(ok=BV(0), ret=[], cons=sub_p.cons, other_entry=oe, other_extra=no_extra, pending=pend))
             elif res == "stop":
                 # A bare STOP returns no data but is still success, same as a real EVM call.
-                outcomes.append(dict(ok=BV(1), ret=[], cons=sub_p.cons, other_entry=(sub_p.init, sub_p.wlog), other_extra=extra))
+                oe, pend = other_entry_and_pending(True)
+                outcomes.append(dict(ok=BV(1), ret=[], cons=sub_p.cons, other_entry=oe, other_extra=extra, pending=pend))
             # "giveup"/"invalid": dropped. If every outcome is dropped, the caller falls back to havoc.
         return outcomes
 
@@ -299,7 +359,16 @@ class Exec:
                     # a `balanceOf` mapping slot equal to token0's own `totalSupply` slot.)
                     p.cons.append(z3.UGE(f(x), BV(1 << 160)))
                     st.append(f(x))
-            elif op == 0x30: st.append(BV(0x6200000000000000000000000000000000000001))
+            elif op == 0x30:
+                # ADDRESS: this execution's own address. Real dispatch (see dispatch_call) needs the
+                # true self_addr here whenever a contract's own bytecode uses `address(this)` for
+                # anything that matters downstream (e.g. the recipient of a token transfer it
+                # initiates) — a hardcoded placeholder would silently misdirect that to the wrong
+                # account, found via exactly that: a deposit's transferFrom recipient landing on a
+                # fixed constant instead of the real contract, making its balance unrecoverable by
+                # any later real dispatch into that contract. Falls back to the historical fixed
+                # placeholder only when self_addr isn't set (single-target callers that never cared).
+                st.append(BV(self.self_addr if self.self_addr is not None else 0x6200000000000000000000000000000000000001))
             elif op == 0x32 or op == 0x33: st.append(BV(self.caller))
             elif op == 0x34: st.append(BV(0))
             elif op == 0x35: st.append(self.cdload(need(st.pop(), "calldataload off")))
@@ -336,15 +405,28 @@ class Exec:
                 # with known bytecode, a concrete 4-byte selector (so which function runs is fixed,
                 # even if its argument bytes are symbolic), and under the recursion-depth cap.
                 outcomes = None
-                if op in (0xF1, 0xFA) and addr_c is not None and addr_c in self.code_map and self.call_depth < self.call_depth_cap:
+                dispatchable = addr_c is not None and (addr_c in self.code_map or addr_c in self.ancestors)
+                if op in (0xF1, 0xFA) and dispatchable and self.call_depth < self.call_depth_cap:
                     if len(data) >= 4 and all(conc(b) is not None for b in data[:4]):
                         outcomes = self.dispatch_call(p, addr_c, data, osv, static=(op == 0xFA)) or None
                 if outcomes:
                     base_snap = p.fork()  # state right after popping this call's own args
                     for i, outcome in enumerate(outcomes):
                         tgt = p if i == 0 else base_snap.fork()
-                        tgt.other[addr_c] = outcome["other_entry"]
+                        if addr_c not in self.ancestors:
+                            # Ordinary 3rd-party callee: its post-call storage thread is tracked in
+                            # `other`, same as always.
+                            tgt.other[addr_c] = outcome["other_entry"]
                         tgt.other.update(outcome["other_extra"])
+                        # pending: writes for a live ancestor (possibly addr_c itself, possibly one
+                        # reached deeper inside this call). Apply the entry for THIS frame's own
+                        # address directly (it's this frame's own storage continuing); anything else
+                        # keeps propagating up via tgt.pend until it reaches its own matching frame.
+                        pend = dict(outcome.get("pending", {}))
+                        if self.self_addr is not None and self.self_addr in pend:
+                            tgt.wlog = pend.pop(self.self_addr)
+                        if pend:
+                            tgt.pend = {**tgt.pend, **pend}
                         tgt.cons = outcome["cons"]
                         tgt.rd = outcome["ret"]
                         for j in range(osv):
@@ -513,7 +595,7 @@ def explore(code, sigs, nargs, init_store, watch, max_states=100000, max_frontie
 
 def explore_sym(code, widths, init_store, watch=None, invariants=None, depth=3, max_paths=300,
                  budget_s=600, caller=int('13' * 20, 16), log=print,
-                 code_map=None, callee_storage=None, self_addr=None):
+                 code_map=None, callee_storage=None, self_addr=None, call_depth_cap=6):
     """Multi-transaction symbolic execution: storage stays symbolic across `depth` transactions, so a
     value chosen in tx1 (e.g. a deposit amount) is solved jointly with the guard in tx3. Returns
     ({label: [(sig, words), ...]}, stats) — `words` is every calldata word after the selector, in
@@ -554,7 +636,7 @@ def explore_sym(code, widths, init_store, watch=None, invariants=None, depth=3, 
                 W = (nargs_or_factory(f"a{t}_{key}_") if callable(nargs_or_factory) else
                      [z3.BitVec(f"a{t}_{key}_{i}", 256) for i in range(nargs_or_factory)])
                 ex = Exec(code, W, sel, caller=caller, code_map=code_map, callee_storage=callee_storage,
-                          self_addr=self_addr, call_depth_cap=1)
+                          self_addr=self_addr, call_depth_cap=call_depth_cap)
                 for p, res in ex.run(init_store, base=base):
                     stats["paths"] += 1; stats["calls"] += len(p.calls)
                     if res == "giveup": stats["giveup"] += 1; continue
