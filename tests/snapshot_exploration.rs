@@ -101,6 +101,8 @@ fn snapshot_campaign_worker() {
         report_dir: root.join("reports").display().to_string(),
         foundry_harness: None,
         mainnet_seed_bundle: None,
+        seed_inputs_dir: None,
+        auto_symseed_budget_secs: None,
         in_memory_bytecode: Some(CODE.to_vec()),
         attacker_harness: false,
         fixture_path: None,
@@ -150,6 +152,13 @@ fn real_campaign_uses_non_root_snapshots_with_portable_replay_material() {
             "RUSTYFUZZ_BINARY_SHA256",
             format!("sha256:{}", "ab".repeat(32)),
         )
+        // provenance::persist only records a sampled subset of executions by default (novel
+        // coverage or a finding) — this test scans the full execution-provenance trail for a
+        // specific structural property (a non-root-snapshot continuation whose storage diff
+        // shows a prior nonzero value), which the sampled subset has no reason to contain even
+        // though the underlying campaign does produce one. Force every execution to be recorded
+        // so the scan below has the full history to search, not just the "interesting" sample.
+        .env("RUSTYFUZZ_PROVENANCE_ALL", "1")
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()

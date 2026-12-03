@@ -583,6 +583,7 @@ mod tests {
             attacker_harness: false,
             fixture_path: None,
             seed_inputs_dir: None,
+            auto_symseed_budget_secs: None,
             foundry_bootstrap: None,
             compact_fork_state: false,
             cores: None,

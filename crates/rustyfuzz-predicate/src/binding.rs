@@ -183,7 +183,7 @@ pub fn extract_bits(word: &[u8; 32], offset_bits: u16, width_bits: u16) -> Optio
     if u32::from(offset_bits) + u32::from(width_bits) > u32::from(SLOT_BITS) {
         return None;
     }
-    if offset_bits % 8 == 0 && width_bits % 8 == 0 {
+    if offset_bits.is_multiple_of(8) && width_bits.is_multiple_of(8) {
         // Byte-aligned (the common case): copy the bytes instead of walking bits.
         let width = usize::from(width_bits / 8);
         let from = 32 - usize::from(offset_bits / 8) - width;
@@ -856,7 +856,13 @@ mod extract_fast_path_tests {
     fn mapping_slot_memo_is_consistent() {
         let key = [7u8; 32];
         let base = [3u8; 32];
-        assert_eq!(mapping_slot(&key, &base), mapping_slot_uncached(&key, &base));
-        assert_eq!(mapping_slot(&key, &base), mapping_slot_uncached(&key, &base));
+        assert_eq!(
+            mapping_slot(&key, &base),
+            mapping_slot_uncached(&key, &base)
+        );
+        assert_eq!(
+            mapping_slot(&key, &base),
+            mapping_slot_uncached(&key, &base)
+        );
     }
 }

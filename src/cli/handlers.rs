@@ -76,6 +76,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             attacker_harness: false,
             fixture: None,
             seed_inputs: None,
+            auto_symseed_budget_secs: None,
             foundry_project: None,
             foundry_test: None,
             compact_fork_state: false,
@@ -128,6 +129,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             attacker_harness,
             fixture,
             seed_inputs,
+            auto_symseed_budget_secs,
             foundry_project,
             foundry_test,
             compact_fork_state,
@@ -237,9 +239,10 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 if let Some(bootstrap) = foundry_bootstrap.as_ref() {
                     Some(bootstrap.state.target)
                 } else if let Some(fixture_path) = fixture.as_deref() {
-                    let state = rusty_fuzz::engine::executable_fixture::ExecutableFixture::load_for_fuzz(
-                        std::path::Path::new(fixture_path),
-                    )?;
+                    let state =
+                        rusty_fuzz::engine::executable_fixture::ExecutableFixture::load_for_fuzz(
+                            std::path::Path::new(fixture_path),
+                        )?;
                     Some(state.target)
                 } else {
                     None
@@ -351,6 +354,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 attacker_harness,
                 fixture_path: fixture.clone(),
                 seed_inputs_dir: seed_inputs.clone(),
+                auto_symseed_budget_secs,
                 foundry_bootstrap,
                 compact_fork_state,
                 cores,
@@ -1114,6 +1118,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                     attacker_harness: false,
                     fixture_path: None,
                     seed_inputs_dir: None,
+                    auto_symseed_budget_secs: None,
                     foundry_bootstrap: None,
                     compact_fork_state: false,
                     cores: None,

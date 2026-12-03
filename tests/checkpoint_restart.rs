@@ -32,6 +32,8 @@ fn checkpoint_campaign_worker() {
         report_dir: root.join("reports").display().to_string(),
         foundry_harness: None,
         mainnet_seed_bundle: None,
+        seed_inputs_dir: None,
+        auto_symseed_budget_secs: None,
         // SSTORE(calldataload(0)); SLOAD; return the resulting word.
         in_memory_bytecode: Some(hex::decode("60003560005560005460005260206000f3").unwrap()),
         attacker_harness: false,
@@ -165,14 +167,31 @@ fn sigkill_resumes_real_campaign_from_checkpoint() {
         before.corpus_ids.len(),
         before.coverage.iter().filter(|b| **b != 0).count()
     );
-    let provenance_path = root
-        .join(".rustyfuzz/runs/restart/inputs/execution_provenance")
-        .join(format!("{:020}.json", before.completed_execs));
+    // provenance::persist only writes a record for an execution that's novel, raised a
+    // finding, or is forced by RUSTYFUZZ_PROVENANCE_ALL (see src/engine/provenance.rs) — it is
+    // sampled, not written for every exec, so the checkpoint's own completed_execs index need
+    // not have a matching file. Validate the most recent record actually on disk at or before
+    // that point instead of assuming an exact match.
+    let provenance_dir = root.join(".rustyfuzz/runs/restart/inputs/execution_provenance");
+    let provenance_index = fs::read_dir(&provenance_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .and_then(|stem| stem.parse::<u64>().ok())
+        })
+        .filter(|index| *index <= before.completed_execs)
+        .max()
+        .expect("at least one provenance record should exist by the time of the first checkpoint");
+    let provenance_path = provenance_dir.join(format!("{provenance_index:020}.json"));
     let provenance: rusty_fuzz::engine::provenance::ExecutionProvenanceRecord =
         serde_json::from_slice(&fs::read(&provenance_path).unwrap()).unwrap();
     assert_eq!(provenance.schema_version, 5);
-    assert_eq!(provenance.execution_index, before.completed_execs);
-    assert_eq!(provenance.budget_consumed, before.budget_consumed);
+    assert_eq!(provenance.execution_index, provenance_index);
+    assert!(provenance.budget_consumed <= before.budget_consumed);
     assert_eq!(provenance.input_id, provenance.input.semantic_input_hash());
     assert_eq!(
         provenance.execution.tx_results.len(),

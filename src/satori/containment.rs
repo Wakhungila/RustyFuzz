@@ -109,12 +109,18 @@ impl ExternalContainment {
             #[cfg(target_os = "linux")]
             Self::Cgroup(cgroup) => cgroup.terminate(),
             #[cfg(target_os = "linux")]
-            Self::Bwrap(cgroup) => match cgroup {
-                Some(cgroup) => cgroup.terminate(),
-                None => Ok(()),
-            },
+            Self::Bwrap(Some(cgroup)) => cgroup.terminate(),
+            #[cfg(target_os = "linux")]
+            Self::Bwrap(None) => Ok(()),
             #[cfg(test)]
             Self::Launcher => Ok(()),
+            // On a non-Linux, non-test build every real variant above is `cfg`-gated away, leaving
+            // this enum with zero constructible variants (`prepare()` always returns `Err` before
+            // ever building a `Self` in that configuration) — but rustc still treats `&mut Self` as
+            // inhabited and requires an exhaustive match regardless, so this arm is unreachable on
+            // every platform that actually builds the other arms and is the *only* arm on the rest.
+            #[allow(unreachable_patterns)]
+            _ => Ok(()),
         }
     }
 }

@@ -725,8 +725,10 @@ mod tests {
             .any(|finding| finding.family == ProtocolInvariantFamily::GenericAccounting));
 
         // The signal is still computed for triage when the threshold is lowered explicitly.
-        let mut lenient = ProtocolInvariantEvaluator::default();
-        lenient.min_persistable_confidence = 30;
+        let lenient = ProtocolInvariantEvaluator {
+            min_persistable_confidence: 30,
+            ..ProtocolInvariantEvaluator::default()
+        };
         assert!(lenient
             .evaluate(&execution)
             .iter()
