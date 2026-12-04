@@ -33,6 +33,17 @@ parser.add_argument('--min-rediscovered', type=int, default=0,
                     help='fail the gate if fewer fixtures are rediscovered (the ratchet)')
 parser.add_argument('--attacker-harness', action='store_true', default=True,
                     help='enable --attacker-harness (default on; the reentrancy probes need it)')
+parser.add_argument('--auto-symseed-budget-secs', type=int, default=15,
+                    help="seconds to let scripts/bench/symexec/symseed.py symbolically explore "
+                         "each fixture before the real campaign starts, auto-importing whatever "
+                         "seed inputs it finds (passed through as --auto-symseed-budget-secs on "
+                         "the fuzzer itself; opt-in there, on by default here). Narrows a "
+                         "cold-start search-budget gap without touching the mutation engine: a "
+                         "seed only helps a fixture the fuzzer's own mutator was already capable "
+                         "of reaching, just not reliably within this gate's tight per-fixture "
+                         "budget. Fails open on any error (missing python3/z3, timeout, no "
+                         "symbols found), same as the fuzzer's own flag -- never a reason this "
+                         "gate fails. 0 disables it.")
 args = parser.parse_args()
 
 binary = Path(args.binary)
@@ -102,11 +113,13 @@ allow_synthetic_fallback = true
         # enterWithdraw, which orchestrate the reentrancy.
         if case_id == 'known-read-only-reentrancy':
             cmd.extend(['--contract', '0x3300000000000000000000000000000000000003'])
+        if args.auto_symseed_budget_secs > 0:
+            cmd.extend(['--auto-symseed-budget-secs', str(args.auto_symseed_budget_secs)])
         start = time.monotonic()
         try:
             proc = subprocess.run(
                 cmd, cwd=case_dir, capture_output=True, text=True,
-                timeout=args.duration_secs + 60,
+                timeout=args.duration_secs + args.auto_symseed_budget_secs + 60,
                 env={**os.environ, 'RUSTYFUZZ_CAMPAIGN_SHUTDOWN_GRACE_SECS': '0'},
             )
             elapsed = time.monotonic() - start
