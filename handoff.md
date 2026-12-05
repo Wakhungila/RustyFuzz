@@ -2,8 +2,10 @@
 
 PR #16 (`prod-readiness-chains-foundry-attacker`) **merged to `main`** (as `5e3c761`, alongside an
 additional "ci: fix all CI gates" commit from the repo owner). Current work is on branch
-`search-quality-flashloan-seeding`, PR [#17](https://github.com/Wakhungila/RustyFuzz/pull/17), open,
-CI running as of commit `a56a517`.
+`search-quality-flashloan-seeding`, PR [#17](https://github.com/Wakhungila/RustyFuzz/pull/17) —
+**CI fully green (15/15) as of commit `6c366e0`, ready to merge, `mergeable_state: clean`.**
+**Merging is blocked for me** (auto-mode denies `gh api .../pulls/17/merge`) — a human needs to
+merge it, same as PR #16 before it.
 
 ## 1. The goal
 
@@ -151,8 +153,9 @@ contract fixtures. Ordered instruction being worked through:
        --out /tmp/symseed_out --symbolic-depth 3 --budget 120
      ```
 
-Items 1-6 above are merged to `main` (`5e3c761`). Item 7 below is on PR #17 (branch
-`search-quality-flashloan-seeding`, commit `a56a517`), CI running, not yet merged.
+Items 1-6 above are merged to `main` (`5e3c761`). Items 7-8 below are on PR #17 (branch
+`search-quality-flashloan-seeding`, final commit `6c366e0`), **CI 15/15 green, `mergeable_state:
+clean`, not yet merged** (needs a human — see §5).
 
 7. **Closed `known-flashloan-price-manipulation`'s gate gap (0/5 → found) via auto-symseed, not a
    mutation-engine change.** Added `--auto-symseed-budget-secs` (default 15, on) to
@@ -173,6 +176,29 @@ Items 1-6 above are merged to `main` (`5e3c761`). Item 7 below is on PR #17 (bra
      `InvariantViolation: reserve0 * reserve1 >= 1000000000000` against the fixture's declared
      target, matching the exact finding shape `validate_autonomous_discovery.py` checks for.
    - No Rust code touched — pure Python/workflow change, so no fmt/clippy/build risk.
+
+8. **Fixed a CI-only failure in item 7's own auto-symseed wiring: missing Python deps on the bare
+   `ubuntu-latest` runner.** Item 7 passed locally (5/5) but failed on CI (back to 4/5,
+   `known-flashloan-price-manipulation` findings=0) — my sandbox happened to already have the deps
+   `scripts/bench/symexec/{symexec,invariants,symseed}.py` need
+   (`z3` → `z3-solver`, `Crypto.Hash.keccak` → `pycryptodome`; confirmed these are the *only* two
+   third-party imports via `grep -hn "^import \|^from " scripts/bench/symexec/*.py`), CI's bare
+   runner did not, and the fuzzer's `run_auto_symseed` fails open on any subprocess error — so
+   the seeding step silently no-opped and the gate quietly regressed to the pre-item-7 baseline
+   instead of failing loudly.
+   - Diagnosed empirically, not by inference: reproduced the exact `ModuleNotFoundError` sequence
+     (`z3` first, then `Crypto` once `z3` alone was installed) in an isolated clean venv with
+     neither package installed, before touching `ci.yml`.
+   - Fix: added a `pip install --quiet z3-solver pycryptodome` step to the `autonomous-smoke` job
+     in `.github/workflows/ci.yml`, right before the "Run autonomous rediscovery gate" step.
+   - Verified the fix mirrors CI's real effect, not just the standalone script: installed both
+     packages into the clean venv, prepended its `bin/` to `PATH` (so the Rust binary's hardcoded
+     `Command::new("python3")` resolves to it), then reran the *entire* gate script end-to-end —
+     5/5 again.
+   - Pushed as commit `6c366e0`; polled CI to full completion (not just "mostly green") via
+     `gh api repos/Wakhungila/RustyFuzz/commits/6c366e0/check-runs` — **15/15 jobs green**. PR #17
+     confirmed via `gh api repos/Wakhungila/RustyFuzz/pulls/17`:
+     `{"mergeable":true,"mergeable_state":"clean","merged":false,"state":"open"}`.
 
 ## 5. What failed and why
 
