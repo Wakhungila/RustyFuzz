@@ -257,6 +257,15 @@ jobs:
           toolchain: 1.97.1
       - name: Build
         run: cargo build --release --locked --bin rusty-fuzz
+      - name: Install symseed auto-seeding dependencies
+        # scripts/bench/symexec/{symseed,symexec,invariants}.py need the z3 python bindings and
+        # pycryptodome (Crypto.Hash.keccak); --auto-symseed-budget-secs (now on by default in
+        # validate_autonomous_discovery.py) fails OPEN without these -- the campaign still runs,
+        # just without a seeding head start -- so a missing install here silently regresses the
+        # rediscovery rate instead of failing loudly. Confirmed by reproducing the exact failure
+        # (ModuleNotFoundError for each, in turn, in a clean venv with neither installed) before
+        # adding this, and confirming both together are sufficient.
+        run: python3 -m pip install --quiet z3-solver pycryptodome
       - name: Run autonomous rediscovery gate
         run: |
           test ! -e config.toml
