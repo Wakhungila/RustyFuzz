@@ -1,11 +1,11 @@
 # RustyFuzz — Handoff
 
-PR #16 (`prod-readiness-chains-foundry-attacker`) **merged to `main`** (as `5e3c761`, alongside an
-additional "ci: fix all CI gates" commit from the repo owner). Current work is on branch
-`search-quality-flashloan-seeding`, PR [#17](https://github.com/Wakhungila/RustyFuzz/pull/17) —
-**CI fully green (15/15) as of commit `6c366e0`, ready to merge, `mergeable_state: clean`.**
-**Merging is blocked for me** (auto-mode denies `gh api .../pulls/17/merge`) — a human needs to
-merge it, same as PR #16 before it.
+PR #16 (`prod-readiness-chains-foundry-attacker`) and PR #17 (`search-quality-flashloan-seeding`,
+the auto-symseed flashloan-gap fix) are both **merged to `main`** (`5e3c761`, then `47633a2`).
+Current work is on branch `satori-benchmark-gate`, PR
+[#18](https://github.com/Wakhungila/RustyFuzz/pull/18) — **CI fully green (15/15), ready to merge,
+`mergeable_state: clean`.** **Merging is blocked for me** (auto-mode denies `gh api .../pulls/<n>/merge`)
+— a human needs to merge it, same as #16 and #17 before it.
 
 ## 1. The goal
 
@@ -200,6 +200,48 @@ clean`, not yet merged** (needs a human — see §5).
      confirmed via `gh api repos/Wakhungila/RustyFuzz/pulls/17`:
      `{"mergeable":true,"mergeable_state":"clean","merged":false,"state":"open"}`.
 
+**PR #17 merged.** Item 9 below is on PR #18 (branch `satori-benchmark-gate`, commit `6485774`),
+**CI 15/15 green, `mergeable_state: clean`, not yet merged** (needs a human — see §5).
+
+9. **Wired a real CI cross-check for Satori's static pipeline against the `known_vulnerable`
+   corpus** (the user's own ask: "cross-check against Slither/Foundry/Satori or a
+   DeFiHackLabs-style corpus of unknown real-world exploits"). Discovered in the process that
+   Satori — a substantial pre-existing AI-guided semantic-audit subsystem under `src/satori/`
+   (ingest → call-graph → critical-function scoring → packetization → LLM hypothesis generation
+   → RustyFuzz job spec + Foundry PoC scaffold → validated verdict; see `docs/SATORI.md`) — had
+   **zero end-to-end CI coverage**: the only `satori::`-touching CI step was a `--features llm`
+   unit test for the Zen client's JSON parsing. `satori ingest` runs the whole no-LLM static
+   pipeline in one shot and needs no API key, Slither, or Foundry, so there was no reason it
+   wasn't already gated.
+   - Added `scripts/validate_satori_benchmark.py`, wired as a new step in the `autonomous-smoke`
+     CI job: runs `rusty-fuzz satori ingest` against the real multi-contract Solidity source at
+     `benchmarks/historical/known_vulnerable/contracts/VulnerableKnownFixtures.sol` (the same
+     fixtures the autonomous-rediscovery gate uses) and asserts the pipeline completes with
+     non-trivial output (parseable `run_id`, populated `critical_functions.json` and
+     `packets/repo_packet.json`).
+   - Verified deterministic (ran twice, identical output modulo the run_id) before wiring in.
+   - Investigated installing Slither and Foundry locally to test the external-analyzer path for
+     real: `slither` installs fine via `pip install slither-analyzer` and runs standalone, but
+     **Satori's own `src/satori/analysis/slither.rs`/`forge` path refuses to run at all without
+     `bubblewrap` present** (`src/satori/containment.rs`: "refusing to run an external analyzer:
+     bubblewrap is unavailable; process groups and cgroups are not security boundaries") —
+     a deliberate fail-closed sandboxing design for processing untrusted repos, not a bug.
+     `bubblewrap` isn't installable in this sandbox (no matching `apt` package, and Foundry's own
+     installer + GitHub release-asset downloads are blocked by the sandbox's network allowlist),
+     so the external-analyzer path itself remains unverified end-to-end here — flagged in §6.
+   - **Found a real, pre-existing, scoped gap while building this**: `detected_protocol_hints`
+     comes back `["Unknown"]` for every one of the `known_vulnerable` fixtures, even though their
+     contract names (`UnauthMintToken`, `NoProductCheckPool`, `ReplayBridge`,
+     `UninitializedProxy`, `ReentrantAttacker`) are about as distinctive as real-world incident
+     patterns get. Per-contract `protocol_hints` in `static_analysis.json` look similarly
+     imprecise (e.g. `UnauthMintToken` tagged `["AMM", "Upgradeability"]`). This is exactly
+     `docs/SATORI.md`'s own listed "Expand deterministic DeFi detectors" next step — not fixed
+     in this PR (deliberately scoped out; it's real detector-heuristics work in
+     `src/satori/analysis/detectors.rs`, not a benchmarking-gate change), just surfaced as a
+     concrete, now-measured, informational line in the new gate's own output (not a gate
+     failure) so it's visible on every CI run from here on rather than only discoverable by
+     hand-inspecting a run directory.
+
 ## 5. What failed and why
 
 - **Cannot merge PR #16 or #17 myself.** `gh api .../pulls/<n>/merge` is denied by the auto-mode
@@ -226,22 +268,35 @@ clean`, not yet merged** (needs a human — see §5).
 
 ## 6. Next steps
 
-0. **A human needs to merge PR #17** (`search-quality-flashloan-seeding`) once its CI is green —
-   same blocker as PR #16 before it.
+0. **A human needs to merge PR #18** (`satori-benchmark-gate`) once reviewed — same blocker as
+   #16 and #17 before it (auto-mode denies `gh api .../merge` for me).
 1. ~~Self-reentrancy dispatch in `scripts/bench/symexec/symexec.py`~~ — **done**, merged.
-2. ~~Close the base-fuzzer search-quality/speed gap vs ItyFuzz~~ — **done this session**, see §4
-   item 7 (PR #17). Closed via auto-symseed wiring into the gate script, not a mutation-engine
-   change; flashloan now 5/5-reliable.
-3. ~~Tighten `--min-rediscovered` from 0(effectively 4) to 5~~ — **done this session**, part of
-   PR #17 (CI's own invocation, not the script's own default — see §3).
-4. Remaining named gaps, not yet scoped: multi-worker/brokered seed import; broader soundness
-   auditing; DeFiHackLabs/Medusa corpus testing; broadening oracle-pack coverage; verifying
-   Satori/Foundry/Slither integration; a CI regression gate for real-protocol fixtures and seeder
-   soundness. None of these started yet — pick based on what the user values most next.
-5. Watch the `RUSTSEC-2026-0387` policy exception's expiry (`security/vulnerability-policy.json`,
+2. ~~Close the base-fuzzer search-quality/speed gap vs ItyFuzz~~ — **done**, merged (PR #17). Closed
+   via auto-symseed wiring into the gate script, not a mutation-engine change; flashloan now
+   5/5-reliable.
+3. ~~Tighten `--min-rediscovered` from 0(effectively 4) to 5~~ — **done**, merged (PR #17).
+4. ~~Wire a CI cross-check against Satori/Foundry/Slither or a DeFiHackLabs-style corpus~~ — **done
+   this session**, see §4 item 9 (PR #18): a no-LLM `satori ingest` smoke/regression gate against
+   the real `known_vulnerable` contract source, now running on every CI build.
+4a. **New, scoped from item 9's own findings:**
+    - Expand Satori's deterministic DeFi detectors (`src/satori/analysis/detectors.rs`) — they
+      currently tag every `known_vulnerable` fixture's protocol as `Unknown` / overly-generic
+      hints (e.g. an ERC20 token tagged `AMM`). This is `docs/SATORI.md`'s own listed next step;
+      now it's measured on every CI run instead of only discoverable by hand.
+    - Get a working `bubblewrap` install into the CI runner (or document provisioning it) so
+      Satori's Slither/Foundry external-analyzer path — currently untested anywhere, including by
+      me this session, because it deliberately refuses to run without `bubblewrap` present — can
+      actually be exercised end-to-end rather than only unit-tested. Could not install `bubblewrap`
+      in my own sandbox (no matching `apt` package; Foundry's installer/release downloads are
+      blocked by the sandbox's network allowlist) — untested whether `ubuntu-latest` GitHub
+      runners have it or can install it cleanly.
+5. Other remaining named gaps, not yet scoped: multi-worker/brokered seed import; broader soundness
+   auditing; DeFiHackLabs/Medusa corpus testing beyond the `known_vulnerable` set; broadening
+   oracle-pack coverage. None of these started yet — pick based on what the user values most next.
+6. Watch the `RUSTSEC-2026-0387` policy exception's expiry (`security/vulnerability-policy.json`,
    expires 2027-02-28) — re-check whether `alloy-signer` has bumped past the vulnerable
    `crypto-bigint` before then, or renew/re-justify the exception.
-6. Since the owner is independently pushing other work straight to `main` (chain-profile/foundry/
+7. Since the owner is independently pushing other work straight to `main` (chain-profile/foundry/
    oracle-binding changes landed in the PR #16 merge commit, outside this session's own work),
    re-check `main`'s actual current state before assuming anything in this handoff about file
    contents elsewhere in the repo still holds — only the specific items listed above as "done" in

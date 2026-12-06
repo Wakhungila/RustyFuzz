@@ -271,6 +271,16 @@ jobs:
           test ! -e config.toml
           rm -rf benchmarks/results/autonomous-rediscovery
           python3 scripts/validate_autonomous_discovery.py --max-execs 6000 --duration-secs 30 --min-rediscovered 5
+      - name: Run Satori static-pipeline benchmark gate
+        # `satori ingest` runs the whole no-LLM static pipeline (ingest -> graph ->
+        # critical-function scoring -> packetization) in one shot and needs no API key,
+        # Slither, or Foundry -- but until now nothing in CI actually invoked it against
+        # real source; the only satori:: coverage was a --features llm unit test for the
+        # Zen client's JSON parsing. This runs it end-to-end against the real multi-contract
+        # fixtures in benchmarks/historical/known_vulnerable and asserts the pipeline
+        # produces non-trivial output (see scripts/validate_satori_benchmark.py's docstring
+        # for what it checks and what it deliberately does NOT treat as a failure).
+        run: python3 scripts/validate_satori_benchmark.py
       - name: Run throughput regression gate
         run: |
           RF_FLOOR_ERC20=150 RF_FLOOR_FLASH=100 python3 scripts/validate_throughput.py --duration-secs 20
