@@ -101,6 +101,13 @@ satori/reports/latest.md
 
 Satori v1 generates RustyFuzz job specs and Foundry scaffolds. It inspects whether concrete replay context exists and reports missing context explicitly. Direct jobs with complete target, RPC, block, and executable sequence context can run bounded RustyFuzz validation.
 
+CI runs the no-LLM static pipeline against
+`benchmarks/historical/known_vulnerable/contracts/VulnerableKnownFixtures.sol`
+through `scripts/validate_satori_benchmark.py`. The 2026-12-06 run completed
+and scored 27 critical functions. This is a pipeline smoke/regression check,
+not evidence that Satori found or validated a vulnerability; protocol
+classification remains heuristic.
+
 ## How To Wire Jobs Into RustyFuzz
 
 Use the generated `satori/runs/<run_id>/jobs/*.rustyfuzz.json` as a machine-readable plan. Each job includes actor roles, sequence template, mutation focus, invariants, objective, success condition, and fork hints when available.

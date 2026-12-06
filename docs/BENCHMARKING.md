@@ -1,17 +1,37 @@
 # Benchmarking
 
-Status: CURRENT plus TARGET notes.
+Status as of **2026-12-06**. This document distinguishes CI regression checks,
+offline fixture results, and comparative measurements; none alone establishes a
+confirmed finding on a deployed protocol.
 
-## Current v0.1 State
+## Current validation snapshot
+
+The `main` CI run at `5ea77f5` passed on 2026-12-06. Its autonomous fixture
+campaign reported matching findings for **5/5** curated offline vulnerable
+fixtures. Each run used a 6,000-execution / 30-second fuzz budget, plus
+symbolic-seeding time. The campaign is given fixture bytecode, ABI, applicable
+invariants, and an attacker harness; the gate counts target-matched finding
+records, not confirmed/minimized bounty reports or novel real-world bugs.
+
+A separate replay regression gate checks the five authored fixture sequences
+through typed predicates and offline PoC generation. It is a replay/proof-pipeline
+regression, not autonomous discovery. The CI Satori check is a no-LLM static
+ingest smoke test, not a vulnerability verdict.
+
+The [Daedaluzz head-to-head](BENCHMARK_VS_ITYFUZZ.md) is the relevant current
+tool comparison. It shows a substantial RustyFuzz search gap under that
+benchmark's measured setup; no parity or superiority claim is supported.
+
+## Current benchmark coverage
 
 Benchmark manifests and deterministic fixtures live under `benchmarks/`.
-The default CI-compatible benchmark smoke is:
+The local benchmark integration command is:
 
 ```bash
 cargo test --test benchmarks --release
 ```
 
-Stage 0.5 result:
+Historical Stage 0.5 result (not a current full-suite count):
 
 ```text
 38 passed, 1 ignored
@@ -49,7 +69,7 @@ claim that a live deployed protocol was fuzzed. Mainnet-fork manifests require
 separate authorization, pinned-state validation, and an isolated local fork;
 the benchmark runner must never submit generated transactions to a live chain.
 
-## Target v0.2 Measurements
+## Future measurements
 
 Future benchmark reports should keep orchestration outside the fuzzing kernel
 and record:

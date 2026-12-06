@@ -13,6 +13,11 @@ Status boundaries:
 Reliability changes and their remaining limits are tracked in
 [docs/SECURITY.md](docs/SECURITY.md).
 
+- **Verification snapshot (2026-12-06)**: `main` CI passed; the autonomous
+  offline-fixture gate reported 5/5 target-matched findings. This is not a
+  5/5 confirmed-vulnerability result or evidence of discovery on live
+  protocols. See [production readiness](docs/PRODUCTION_READINESS.md) and
+  [benchmarking](docs/BENCHMARKING.md) for scope and limitations.
 - **Working today**: EVM fuzzing campaigns (bounded/unbounded), semantic
   input identity with corpus deduplication, snapshot state exploration,
   replay/minimize/promote pipeline with deterministic proof gating, versioned

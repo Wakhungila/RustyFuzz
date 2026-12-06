@@ -1,8 +1,26 @@
-# PRODUCTION_READINESS.md — checklist for launch
+# PRODUCTION_READINESS.md — current status
 
-Status as of 2026-11-12, branch `prod-hardening`, 12 commits on top of
-upstream `main` (`a9e2589`). Every claim below is verified by a command you
-can run; nothing is aspirational unless it says **ROADMAP**.
+Status as of **2026-12-06**, `main` at `5ea77f5`. This is a snapshot of the
+capabilities and evidence currently in the repository; benchmark gates are not
+claims of production-target coverage or bounty-grade findings.
+
+## Verification snapshot
+
+The [2026-12-06 CI run](https://github.com/Wakhungila/RustyFuzz/actions/runs/47620067936)
+completed successfully on this commit. All applicable push jobs passed; the
+PR-only Integration Tests job was skipped as configured. The latest PR run
+before the push also passed.
+
+The separate documentation-deployment workflow was not triggered by that
+source-only push; its latest recorded run is a failure from 2026-09-25. This
+snapshot therefore does not claim that the current documentation site deployed
+successfully. Changes under `docs-site/` should trigger that workflow when
+pushed and need a fresh successful run.
+
+The run covered formatting, Clippy, workspace checks and tests, security scans,
+per-crate sanitizers, Linux/macOS builds, executable-oracle controls, replay
+regression, autonomous fixture campaigns, Satori's static pipeline,
+throughput/determinism checks, and a Daedaluzz subset.
 
 ---
 
@@ -30,7 +48,7 @@ can run; nothing is aspirational unless it says **ROADMAP**.
 | 2.4 | CI replay regression gate pins 5/5 replay-verified + 0 false positives + gate2 parity; ratchet can only tighten | DONE (`cd685b9`) | `.github/workflows/ci.yml` (Replay Regression Gate job); script exits non-zero on any regression |
 | 2.5 | Historical `mainnet_fork` cases (Audius 2022, Euler 2023) | **BLOCKED — needs one-time RPC capture** | Audius capture lacks token/WETH balance-mapping slots; Euler has no capture at block 16817995. Re-capture with extended slot manifest, then add typed predicates; the gate already fails any discovery claim without one. ROADMAP until captures exist |
 | 2.6 | Baseline report updated honestly | DONE | `docs/backtest/BASELINE_REPORT.md` header |
-| 2.7 | **Autonomous rediscovery** (fuzz engine finds bugs WITHOUT authored calldata) — the ItyFuzz-class capability | **DONE (gate real; baseline rate is the honest ratchet)** | The `--attacker-harness` flag (GAP-2) + SMT `smt` feature (GAP-3) + `--fixture` flag (load offline fixture state into the fuzz CacheDB) are all landed. The autonomous rediscovery gate (`scripts/validate_autonomous_discovery.py` + CI job `autonomous-smoke`) runs `rusty-fuzz fuzz --fixture <known_vulnerable> --attacker-harness` against each executable fixture with a tight budget and reports whether the fuzzer's OWN mutator found the bug (no authored calldata). The honest baseline rate is the ratchet — it only tightens as SMT depth, attacker mutation, and throughput improve. |
+| 2.7 | **Autonomous fixture detection without replaying authored exploit transactions** | **5/5 in the 2026-12-06 CI run; limited fixture evidence** | `scripts/validate_autonomous_discovery.py` runs the fuzzer against five offline fixtures with a 6,000-execution / 30-second campaign budget and a 15-second symbolic-seeding allowance. It supplies curated fixture bytecode, ABI, invariants where applicable, and an attacker harness. The gate counts target-matched finding records; it does not require each result to satisfy the confirmation gate, minimization, or Foundry-PoC criteria. This is a useful autonomous-search regression result, not proof of 5 confirmed vulnerabilities or cold-start performance on unknown contracts. |
 
 ## 3. Dead code and provenance hygiene
 
@@ -64,8 +82,8 @@ can run; nothing is aspirational unless it says **ROADMAP**.
 # 1. Clean gates
 cargo fmt --all --check
 cargo clippy --workspace --all-targets          # 0 warnings
-cargo test --workspace --lib                     # ~790 tests, 0 failures
-cargo test --test benchmarks                     # 52 tests
+cargo test --workspace --lib
+cargo test --test benchmarks
 cargo test --test end_to_end_smoke               # 2 tests (1 live-gated, ignored)
 
 # 2. Detection gates (after cargo build --release --bin rusty-fuzz)
@@ -77,17 +95,24 @@ cargo build --release --locked --bin rusty-fuzz --bin benchmark
 scripts/verify-release-artifacts.sh              # if cutting a tagged release
 ```
 
-## 7. What must happen outside this sandbox (durability)
+## 7. Remaining readiness work
 
-1. **Push the branch**: `git push origin prod-hardening` — this environment has
-   no GitHub credentials; the 12 commits exist only locally until pushed.
-   Open the PR against `main` and let CI (including `rediscovery-gate`) run.
-2. **Historical captures** (when RPC access exists):
-   `rusty-fuzz capture` at Euler block 16817995 and an Audius re-capture with
-   token/WETH mapping slots, then author their `InvariantViolated` predicates
-   and flip the gate to include them.
-3. **Release tag**: cut `v0.2.0` after CI green; `build-release.sh` +
-   `verify-release-artifacts.sh` handle provenance.
+1. **Real-target validation:** no independently confirmed novel finding on a
+   live protocol is documented in this repository as of this snapshot. Run
+   only against targets and methods explicitly authorized by the active
+   program; see [SECURITY.md](SECURITY.md).
+2. **Historical captures:** Audius and Euler remain inconclusive until the
+   missing fork-state captures and required state slots are available and
+   predicates are bound.
+3. **External analyzer path:** Satori's no-LLM static ingest has a CI smoke
+   gate, but its bubblewrap-contained Slither/Foundry execution path has not
+   been demonstrated end-to-end in CI.
+4. **Broader comparison:** the current Daedaluzz head-to-head still shows a
+   material search gap versus ItyFuzz; see
+   [BENCHMARK_VS_ITYFUZZ.md](BENCHMARK_VS_ITYFUZZ.md). No parity or superiority
+   claim is supported.
+5. **Release:** complete release-specific checks and provenance verification
+   before publishing a versioned binary.
 
 ## 8. Honest capability statement (for the launch post)
 
@@ -99,9 +124,10 @@ scripts/verify-release-artifacts.sh              # if cutting a tagged release
   SMT-backed concolic path solving behind the `smt` feature (linear-arith +
   bitwise + comparison over 256-bit symbolic calldata); 5/5 replay-verified
   regression gate in CI.
-- **Not claimed**: autonomous cold-start rediscovery of historical bugs at
-  ityfuzz strength (the replay gate verifies authored exploits, not autonomous
-  discovery — the autonomous gate is real but the baseline rate is 0/5 today,
-  ratcheting as SMT depth + attacker mutation improve); keccak/mapping
-  constraint solving (z3 has no keccak theory). These are named integration
-  points, not silent gaps.
+- **Not claimed**: autonomous cold-start rediscovery on unknown real-world
+  targets, parity with ItyFuzz, or a confirmed novel live-protocol finding.
+  The 5/5 autonomous result is for curated offline fixtures and counts
+  target-matched finding records; the separate replay gate verifies the
+  authored fixture sequences with typed predicates and generated PoCs.
+  Keccak/mapping path constraints are also outside the current SMT solver's
+  supported theory.

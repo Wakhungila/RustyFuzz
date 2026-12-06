@@ -33,6 +33,18 @@ RPC sanitization removes sensitive URL components in designated persistence/logg
 
 Foundry, Slither, compilers, and generated test projects increase the execution surface. Use isolated workers with minimal credentials and explicit resource/network policy when processing unfamiliar repositories. Do not mount your entire development home directory into such a worker.
 
+## Authorized target testing
+
+RustyFuzz may be used for bug-bounty or audit-contest research only when the
+specific target and testing method are allowed by the active program's scope
+and rules. A local fork is a safety boundary, not authorization. For deployed
+targets, use read-only RPC access, keep execution on an isolated local fork,
+never broadcast generated transactions, and respect program/provider limits.
+Do not test out-of-scope systems or perform actions that can alter production
+state, access unauthorized data, or degrade service. Submit findings only
+through approved channels, and use AI-generated material only when the program
+explicitly permits it. See the [project security policy](https://github.com/Wakhungila/RustyFuzz/blob/main/docs/SECURITY.md).
+
 ## Dependencies and build provenance
 
 The repository includes a dependency vulnerability policy and validation script under `security/` and `scripts/validate_vulnerability_policy.py`. Use current CI results and release verification artifacts to assess a particular build; a documentation statement is not evidence that your binary passed those checks.

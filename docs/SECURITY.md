@@ -2,16 +2,32 @@
 
 Status: CURRENT project policy.
 
-RustyFuzz is a defensive smart-contract fuzzing tool. Repository work should
-focus on engine correctness, deterministic replay, artifact integrity, and
-evidence quality.
+RustyFuzz is a defensive smart-contract testing tool. Authorized vulnerability
+research, including bug-bounty and audit-contest work, is permitted only when
+the specific target and testing method are explicitly in scope and permitted by
+the program's current rules. This repository policy is not itself authorization
+to test any third-party system.
 
-Do not use this repository workstream for:
+For deployed targets:
 
-- bug-bounty hunting;
-- target exploitation;
-- live attack activity;
-- unrelated security testing.
+- Confirm the program is active, the exact contract and chain are in scope, and
+  automated fuzzing, local forking, and any required RPC access are allowed.
+- Execute generated transactions only in an isolated local fork or another
+  program-approved test environment. Never broadcast fuzz-generated transactions
+  to a live chain or use real funds.
+- Use read-only RPC access, respect provider and program rate limits, and stop if
+  testing could degrade service, modify production state, access unauthorized
+  accounts or data, or exceed the program's safe-harbor terms.
+- Do not test out-of-scope contracts, dependencies, users, or infrastructure.
+  If the program disallows automation or local-fork testing, do not run that
+  campaign.
+- Submit findings only through the program's authorized reporting channel and
+  follow its disclosure timeline. Use Satori/LLM-generated material only when
+  the program explicitly permits it.
+
+For local development and regression testing, prefer the checked-in fixtures
+and controlled test deployments. Production-target testing is never a substitute
+for an active authorization and scope review.
 
 Operational guidance:
 

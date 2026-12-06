@@ -1,5 +1,24 @@
 # RustyFuzz — Handoff
 
+> **Current snapshot — 2026-12-06:** `main` is at `5ea77f5`. The latest
+> [CI run](https://github.com/Wakhungila/RustyFuzz/actions/runs/47620067936)
+> passed all applicable jobs. The Satori static-pipeline gate and autonomous
+> fixture gate are on `main`; the latter reported target-matched findings for
+> 5/5 curated offline fixtures at 6,000 executions / 30 seconds per campaign,
+> with symbolic seeding and supplied fixture context. This is not 5/5
+> confirmation-tier or bounty-grade findings. The separate replay gate checks
+> five authored exploit sequences with typed predicates and PoC generation.
+> No independently verified novel live-protocol finding is documented here.
+>
+> The dated PR and branch status notes below are a chronological work log from
+> the PR #16–#18 development period; they are retained as history and are not
+> the current merge/CI status. See
+> [docs/PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md) for the
+> maintained status and limitations, and [docs/SECURITY.md](docs/SECURITY.md)
+> for authorized testing policy.
+
+## Historical PR #16–#18 development log
+
 PR #16 (`prod-readiness-chains-foundry-attacker`) and PR #17 (`search-quality-flashloan-seeding`,
 the auto-symseed flashloan-gap fix) are both **merged to `main`** (`5e3c761`, then `47633a2`).
 Current work is on branch `satori-benchmark-gate`, PR

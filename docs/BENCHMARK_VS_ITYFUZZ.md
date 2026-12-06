@@ -2,6 +2,22 @@
 
 Measured 2026-11-20 in the sandbox. Harness: `scripts/bench/daedaluzz.py`.
 
+## Status update — 2026-12-06
+
+The latest `main` CI run (`5ea77f5`) passed and its autonomous campaign gate
+reported target-matched findings for 5/5 curated offline fixtures. That gate
+uses fixture bytecode, supplied ABIs and applicable invariants, an attacker
+harness, and symbolic seeding; it does not require confirmation-tier proofs,
+minimization, or Foundry PoCs. It is not a substitute for this Daedaluzz
+comparison and does not demonstrate discovery on unknown deployed contracts.
+
+The measured comparison below remains the best current direct comparison in
+this repository: ItyFuzz found 78/210 bugs in one run per maze, while RustyFuzz
+confirmed 13/10/15 per seed across three runs (mean 12.7, union 21). The setup
+and run counts differ, so treat the roughly 6x gap as an estimate, not a
+definitive ranking. No independently verified novel live-protocol finding is
+documented in this repository as of this update.
+
 **Setup.** Daedaluzz mazes 0-4 (210 assertion bugs total), each rewritten by
 `scripts/bench/instrument_maze.py` so `emit AssertionFailed("N"); assert(false);` becomes a
 non-reverting `bug(N)` that sets a state flag (read by RustyFuzz `--invariants`) and emits ItyFuzz's
@@ -123,7 +139,9 @@ With `--compact-fork-state`, compacting a non-root snapshot absorbed its warm st
 root (state leak; oracle then "found" them on reverting txs). Fix: `ForkDb::detached_clone()` before
 compaction of non-root snapshots, plus `findings_reproduce` in artifact persistence: every finding
 (pack and predicate) must re-establish on a stateful replay from pristine state or no artifact is written.
-Autonomous gate after the fix: 5/5 with verified artifacts.
+Autonomous fixture gate after the fix: 5/5 target-matched finding records.
+Artifact persistence requires a finding to survive stateful replay, but this
+gate does not require the confirmation tier, minimization, or PoC criteria.
 
 ### Judge-verified A/B (mazes 0-4, 45 s, seeds 1-2, single-process; confirmed bugs, all stored inputs)
 | config | seed 1 | seed 2 | mean | union |

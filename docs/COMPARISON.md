@@ -5,6 +5,12 @@
 > production-readiness claims. Use `docs/ARCHITECTURE.md`,
 > `docs/BENCHMARKING.md` as the current
 > source of truth.
+>
+> **Current ItyFuzz comparison (2026-12-06):** use
+> [BENCHMARK_VS_ITYFUZZ.md](BENCHMARK_VS_ITYFUZZ.md). The historical feature
+> claims below—especially claims about ItyFuzz's symbolic execution,
+> multi-transaction support, and relative performance—are not reliable for
+> current comparisons.
 
 ## Overview
 
