@@ -1,8 +1,8 @@
 title: RustyFuzz
 description: Stateful EVM fuzzing. Reproducible execution. Evidence you can inspect.
 theme: just-the-docs
-url: ""
-baseurl: ""
+url: "https://wakhungila.github.io"
+baseurl: "/RustyFuzz"
 lang: en
 search_enabled: true
 heading_anchors: true
