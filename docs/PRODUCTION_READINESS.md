@@ -111,6 +111,17 @@ scripts/verify-release-artifacts.sh              # if cutting a tagged release
    material search gap versus ItyFuzz; see
    [BENCHMARK_VS_ITYFUZZ.md](BENCHMARK_VS_ITYFUZZ.md). No parity or superiority
    claim is supported.
+6. **Real-incident corpus (scoped, not yet executed):** the 5-fixture
+   autonomous-rediscovery gate proves rediscovery against fixtures this repo
+   authored itself. [docs/DEFIHACKLABS_CORPUS.md](DEFIHACKLABS_CORPUS.md)
+   scopes replacing that with real-world incidents from
+   [SunWeb3Sec/DeFiHackLabs](https://github.com/SunWeb3Sec/DeFiHackLabs):
+   `scripts/defihacklabs_manifest.py` extracts a manifest of 401 (of 910)
+   incidents resolved to a `{chain, fork_block, vulnerable_contract}` triple
+   purely offline, and `scripts/validate_defihacklabs_rediscovery.py` is a
+   manual-run (not CI-gated — see that doc for why: per-chain archive-RPC
+   access is a real cost/availability constraint) sweep runner. No sweep has
+   been executed yet; this is the extraction/tooling half only.
 5. **Release:** complete release-specific checks and provenance verification
    before publishing a versioned binary.
 
