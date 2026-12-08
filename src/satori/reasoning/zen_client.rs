@@ -168,7 +168,15 @@ async fn complete_json_impl(model: &str, prompt: &str) -> SatoriResult<String> {
             endpoint,
             override_model
         );
-        return request_json(&endpoint, &key, &override_model, prompt).await;
+        return request_json(
+            &endpoint,
+            &key,
+            &override_model,
+            prompt,
+            "SATORI_LLM_API_BASE override",
+            "SATORI_LLM_API_KEY",
+        )
+        .await;
     }
     // Check for NVIDIA API key next
     if let Some(nvapi_key) = std::env::var("NVIDIA_API_KEY")
@@ -186,6 +194,8 @@ async fn complete_json_impl(model: &str, prompt: &str) -> SatoriResult<String> {
         &key,
         model,
         prompt,
+        "Zen",
+        "OPENCODE_API_KEY",
     )
     .await
 }
@@ -423,6 +433,8 @@ async fn request_json(
     key: &str,
     model: &str,
     prompt: &str,
+    provider_label: &str,
+    auth_env_hint: &str,
 ) -> SatoriResult<String> {
     use std::time::Duration;
     let client = reqwest::Client::builder()
@@ -456,10 +468,10 @@ async fn request_json(
                 }
                 return Err(if error.is_timeout() {
                     anyhow::anyhow!(
-                        "Zen request timed out; no provider response body or credentials logged"
+                        "{provider_label} request timed out; no provider response body or credentials logged"
                     )
                 } else {
-                    anyhow::anyhow!("Zen network request failed; no provider response body or credentials logged")
+                    anyhow::anyhow!("{provider_label} network request failed; no provider response body or credentials logged")
                 });
             }
         };
@@ -477,7 +489,7 @@ async fn request_json(
                 continue;
             }
             return Err(anyhow::anyhow!(
-                "Zen rate limit or quota exhausted after {ZEN_MAX_ATTEMPTS} attempts; retry later or check Zen quota"
+                "{provider_label} rate limit or quota exhausted after {ZEN_MAX_ATTEMPTS} attempts; retry later or check {provider_label} quota"
             ));
         }
         if status.is_server_error() {
@@ -493,7 +505,7 @@ async fn request_json(
                 continue;
             }
             return Err(anyhow::anyhow!(
-                "Zen provider unavailable after {ZEN_MAX_ATTEMPTS} attempts (HTTP {status})"
+                "{provider_label} provider unavailable after {ZEN_MAX_ATTEMPTS} attempts (HTTP {status})"
             ));
         }
         if matches!(
@@ -501,12 +513,12 @@ async fn request_json(
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
         ) {
             return Err(anyhow::anyhow!(
-                "Zen authentication or model access failed (HTTP {status}); verify OPENCODE_API_KEY and workspace model access"
+                "{provider_label} authentication or model access failed (HTTP {status}); verify {auth_env_hint} and workspace model access"
             ));
         }
         if !status.is_success() {
             return Err(anyhow::anyhow!(
-                "Zen model or request rejected (HTTP {status}, model={model}); verify the model ID and endpoint access; no paid fallback attempted"
+                "{provider_label} model or request rejected (HTTP {status}, model={model}, endpoint={endpoint}); verify the model ID and endpoint access; no paid fallback attempted"
             ));
         }
         let mut bytes = Vec::new();
@@ -621,9 +633,16 @@ mod tests {
     #[tokio::test]
     async fn authentication_failure_is_actionable_and_does_not_expose_provider_body() {
         let (endpoint, hits, worker) = spawn_http_responses(vec![401]);
-        let error = request_json(&endpoint, "test-secret-key", "big-pickle", "return JSON")
-            .await
-            .expect_err("authentication failure must fail");
+        let error = request_json(
+            &endpoint,
+            "test-secret-key",
+            "big-pickle",
+            "return JSON",
+            "TestProvider",
+            "TEST_API_KEY",
+        )
+        .await
+        .expect_err("authentication failure must fail");
         worker.join().unwrap();
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         let message = error.to_string();
@@ -636,9 +655,16 @@ mod tests {
     #[tokio::test]
     async fn retry_exhaustion_is_bounded_and_does_not_expose_provider_body() {
         let (endpoint, hits, worker) = spawn_http_responses(vec![503, 503, 503]);
-        let error = request_json(&endpoint, "test-secret-key", "big-pickle", "return JSON")
-            .await
-            .expect_err("retry exhaustion must fail");
+        let error = request_json(
+            &endpoint,
+            "test-secret-key",
+            "big-pickle",
+            "return JSON",
+            "TestProvider",
+            "TEST_API_KEY",
+        )
+        .await
+        .expect_err("retry exhaustion must fail");
         worker.join().unwrap();
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
         let message = error.to_string();
@@ -803,6 +829,8 @@ mod tests {
                 "test-key",
                 "big-pickle",
                 "api_key = request-secret",
+                "TestProvider",
+                "TEST_API_KEY",
             )
             .await
             .unwrap(),
