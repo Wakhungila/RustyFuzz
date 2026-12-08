@@ -1,5 +1,6 @@
 use crate::common::fs_security::ensure_path_contained;
 use crate::satori::analysis::analyze_project;
+use crate::satori::analysis::ast::aggregate_protocol_hints;
 use crate::satori::budget::BudgetTracker;
 use crate::satori::cache::ResponseCache;
 use crate::satori::error::SatoriResult;
@@ -85,7 +86,7 @@ pub fn ingest_graph_packets(
 ) -> SatoriResult<PipelineArtifacts> {
     let run = create_run(path, config.clone())?;
     write_json_in_run(&run.run_dir, Path::new("run.json"), &run)?;
-    let project = ingest_project(path, &run.run_dir)?;
+    let mut project = ingest_project(path, &run.run_dir)?;
     ensure_project_bound_to_run(&run, &project)?;
     let analysis = analyze_project(
         &project,
@@ -93,6 +94,14 @@ pub fn ingest_graph_packets(
         config.external_foundry_opt_in(),
         config.external_slither_opt_in(),
     )?;
+    // ingest_project can only ever write the `[Unknown]` placeholder, since
+    // it runs before any contract has been parsed; now that analyze_project
+    // has the real per-contract protocol_hints, fold them into the
+    // project-level summary and persist the corrected project.json so a
+    // later `satori audit`/revalidation run loading this same run directory
+    // sees the real hints too, not the placeholder.
+    project.detected_protocols = aggregate_protocol_hints(&analysis.contracts);
+    write_json_in_run(&run.run_dir, Path::new("project.json"), &project)?;
     let graph = build_graph(&project, &analysis, &run.run_dir)?;
     let memory = MemoryStore::new(&config.memory_path);
     build_repo_packet(&project, &analysis, &graph, &run.run_dir)?;
