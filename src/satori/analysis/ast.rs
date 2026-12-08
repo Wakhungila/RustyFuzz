@@ -16,16 +16,32 @@ pub fn extract_contracts_and_functions(
         let Some(text) = file.text.as_deref() else {
             continue;
         };
-        let file_contracts = extract_contract_names(text);
-        for contract in &file_contracts {
+        let spans = contract_line_spans(text);
+        let lines = text.lines().collect::<Vec<_>>();
+        if spans.is_empty() {
+            // Fallback for text this heuristic scanner couldn't segment (no
+            // recognizable contract/interface/library/abstract-contract
+            // declaration, or a mismatched-brace malformed file): treat the
+            // whole file as a single unnamed scope, same as the old
+            // behaviour, rather than silently emitting nothing.
             contracts.push(ContractSummary {
-                name: contract.clone(),
+                name: "UnknownContract".to_string(),
                 file: file.relative_path.clone(),
                 protocol_hints: protocol_hints(text),
                 functions: Vec::new(),
             });
+        } else {
+            for span in &spans {
+                let body = lines[span.start_line..=span.end_line.min(lines.len() - 1)].join("\n");
+                contracts.push(ContractSummary {
+                    name: span.name.clone(),
+                    file: file.relative_path.clone(),
+                    protocol_hints: protocol_hints(&body),
+                    functions: Vec::new(),
+                });
+            }
         }
-        for function in extract_functions(file, text, &file_contracts) {
+        for function in extract_functions(file, text, &spans) {
             functions.push(function);
         }
     }
@@ -39,40 +55,188 @@ pub fn extract_contracts_and_functions(
     (contracts, functions)
 }
 
-fn extract_contract_names(text: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        for keyword in ["contract ", "abstract contract ", "interface ", "library "] {
-            if let Some(rest) = trimmed.strip_prefix(keyword) {
-                let name = rest
-                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .next()
-                    .unwrap_or_default();
-                if !name.is_empty() {
-                    names.push(name.to_string());
-                }
-            }
-        }
-    }
-    if names.is_empty() {
-        names.push("UnknownContract".to_string());
-    }
-    names
+/// A single top-level `contract`/`abstract contract`/`interface`/`library`
+/// declaration's name and the (0-indexed, inclusive) line range of its body,
+/// from the declaration line through the line holding its matching closing
+/// brace. Used so a multi-contract file (very common: a vault file that also
+/// declares its own minimal token interface, a bridge file with a shared
+/// library, ...) attributes each function and each protocol-detection
+/// heuristic to the contract it actually belongs to, instead of silently
+/// collapsing every declaration in the file onto the first one.
+struct ContractSpan {
+    name: String,
+    start_line: usize,
+    end_line: usize,
 }
 
-fn extract_functions(file: &SourceFile, text: &str, contracts: &[String]) -> Vec<FunctionSummary> {
+/// Blanks out `// line` and `/* block */` comments and `"..."`/`'...'`
+/// string-literal contents (replacing their characters with spaces, never
+/// removing a line) so brace-counting below can't be thrown off by a stray
+/// `{`/`}` inside a comment or a string -- a real failure mode for the old
+/// whole-file-text heuristics this replaces. Line count and line *content
+/// outside* comments/strings are preserved exactly; only the contents of
+/// comments and string literals are redacted to whitespace.
+fn strip_comments_and_strings(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0usize;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut in_string: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_line_comment {
+            out.push(if c == '\n' {
+                in_line_comment = false;
+                '\n'
+            } else {
+                ' '
+            });
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if c == '*' && chars.get(i + 1) == Some(&'/') {
+                in_block_comment = false;
+                out.push(' ');
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+            out.push(if c == '\n' { '\n' } else { ' ' });
+            i += 1;
+            continue;
+        }
+        if let Some(quote) = in_string {
+            if c == '\\' && i + 1 < chars.len() {
+                out.push(' ');
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+            if c == quote {
+                in_string = None;
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+            out.push(if c == '\n' { '\n' } else { ' ' });
+            i += 1;
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            in_line_comment = true;
+            out.push(' ');
+            out.push(' ');
+            i += 2;
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            in_block_comment = true;
+            out.push(' ');
+            out.push(' ');
+            i += 2;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            in_string = Some(c);
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Finds every top-level contract/interface/library declaration and its body
+/// span. Returns an empty Vec if no declaration is found at all (caller
+/// falls back to treating the whole file as one scope), and is conservative
+/// about an unresolvable body: a declaration whose closing brace can't be
+/// found is given a span running to the end of the file rather than being
+/// dropped, so its functions and protocol hints are still attributed
+/// somewhere rather than silently lost.
+fn contract_line_spans(text: &str) -> Vec<ContractSpan> {
+    let cleaned = strip_comments_and_strings(text);
+    let clean_lines: Vec<&str> = cleaned.lines().collect();
+    // strip_comments_and_strings is 1:1 on newlines, but fall back safely if
+    // that invariant is ever violated instead of indexing out of bounds.
+    if clean_lines.len() != text.lines().count() {
+        return Vec::new();
+    }
+
+    let mut spans = Vec::new();
+    for (start_line, line) in clean_lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        for keyword in ["contract ", "abstract contract ", "interface ", "library "] {
+            let Some(rest) = trimmed.strip_prefix(keyword) else {
+                continue;
+            };
+            let name = rest
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let mut depth = 0i32;
+            let mut opened = false;
+            let mut end_line = clean_lines.len() - 1;
+            'scan: for (offset, scan_line) in clean_lines[start_line..].iter().enumerate() {
+                for ch in scan_line.chars() {
+                    match ch {
+                        '{' => {
+                            depth += 1;
+                            opened = true;
+                        }
+                        '}' => {
+                            depth -= 1;
+                            if opened && depth == 0 {
+                                end_line = start_line + offset;
+                                break 'scan;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            spans.push(ContractSpan {
+                name: name.to_string(),
+                start_line,
+                end_line,
+            });
+            // A line can only open one declaration (`contract Foo is Bar {`
+            // never also starts `interface Baz {` on the same line), so stop
+            // checking the remaining keywords for this line once one hits.
+            break;
+        }
+    }
+    spans
+}
+
+fn contract_name_for_line(spans: &[ContractSpan], line_idx: usize) -> Option<&str> {
+    spans
+        .iter()
+        .find(|span| span.start_line <= line_idx && line_idx <= span.end_line)
+        .map(|span| span.name.as_str())
+}
+
+fn extract_functions(
+    file: &SourceFile,
+    text: &str,
+    spans: &[ContractSpan],
+) -> Vec<FunctionSummary> {
     let mut result = Vec::new();
     let lines = text.lines().collect::<Vec<_>>();
-    let contract = contracts
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "UnknownContract".to_string());
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
         if !trimmed.starts_with("function ") && !trimmed.starts_with("constructor(") {
             continue;
         }
+        let contract = contract_name_for_line(spans, idx)
+            .map(str::to_string)
+            .unwrap_or_else(|| "UnknownContract".to_string());
         let raw_snippet = lines[idx..lines.len().min(idx + 18)].join("\n");
         let snippet = redact_source_text(&raw_snippet);
         // A parameter list may span several lines; keep joining until the
@@ -444,10 +608,89 @@ fn protocol_hints(text: &str) -> Vec<ProtocolType> {
     if lower.contains("upgradeto") || lower.contains("initializer") {
         hints.push(ProtocolType::Upgradeability);
     }
+    // A bare fungible-token implementation: declares its own balance/supply
+    // bookkeeping and a transfer surface, rather than merely calling a
+    // token it imports (which would already be caught by detectors.rs'
+    // separate "token_transfer" detector signal without this hint).
+    let looks_like_token_ledger = lower.contains("totalsupply") && lower.contains("balanceof");
+    let has_transfer_surface =
+        lower.contains("function transfer(") || lower.contains("function transferfrom(");
+    if looks_like_token_ledger && has_transfer_surface {
+        hints.push(ProtocolType::ERC20);
+    }
+    // Cross-domain message/value relay: a replayable message identifier, an
+    // explicit cross-chain vocabulary, or a finalize-style entrypoint paired
+    // with a processed/consumed flag are all structural bridge signals that
+    // don't depend on the contract happening to be named "Bridge".
+    if lower.contains("messagehash")
+        || lower.contains("crosschain")
+        || lower.contains("cross-chain")
+        || lower.contains("relayer")
+        || (lower.contains("finalize(") && lower.contains("processed"))
+    {
+        hints.push(ProtocolType::Bridge);
+    }
+    let has_stake_surface =
+        lower.contains("function stake(") || lower.contains("function unstake(");
+    if has_stake_surface || lower.contains("rewardrate") || lower.contains("rewardspersecond") {
+        hints.push(ProtocolType::Staking);
+    }
+    // Liquid staking specifically: a stake/unstake surface combined with a
+    // rebasing/exchange-rate mechanism that turns a stake into a tradeable,
+    // appreciating receipt token (what makes it "liquid" rather than a plain
+    // lock-up staking contract).
+    if has_stake_surface
+        && (lower.contains("exchangerate")
+            || lower.contains("rebase")
+            || lower.contains("sharesof")
+            || lower.contains("pricepershare"))
+    {
+        hints.push(ProtocolType::LiquidStaking);
+    }
+    if lower.contains("function propose(")
+        || lower.contains("quorum")
+        || (lower.contains("function vote(") && lower.contains("proposal"))
+    {
+        hints.push(ProtocolType::Governance);
+    }
+    if lower.contains("openposition")
+        || lower.contains("fundingrate")
+        || (lower.contains("leverage") && lower.contains("margin"))
+    {
+        hints.push(ProtocolType::Perps);
+    }
+    if lower.contains("strike")
+        && (lower.contains("function exercise(")
+            || lower.contains("premium")
+            || lower.contains("expiry"))
+    {
+        hints.push(ProtocolType::Options);
+    }
     if hints.is_empty() {
         hints.push(ProtocolType::Unknown);
     }
     hints
+}
+
+/// Deduplicated, deterministic union of every contract's own protocol hints
+/// in a project, for the repo-level `detected_protocol_hints` summary. Falls
+/// back to `[Unknown]` only when truly nothing was recognized anywhere --
+/// never silently discards real hints the per-contract analysis found, which
+/// is the bug this replaces (the project-level summary used to be fixed at
+/// ingest time, before any contract had even been parsed, and nothing ever
+/// updated it afterward).
+pub fn aggregate_protocol_hints(contracts: &[ContractSummary]) -> Vec<ProtocolType> {
+    let mut found: Vec<ProtocolType> = contracts
+        .iter()
+        .flat_map(|contract| contract.protocol_hints.iter().cloned())
+        .filter(|hint| *hint != ProtocolType::Unknown)
+        .collect();
+    found.sort();
+    found.dedup();
+    if found.is_empty() {
+        found.push(ProtocolType::Unknown);
+    }
+    found
 }
 
 #[allow(dead_code)]
@@ -491,6 +734,10 @@ mod tests {
     }
 
     fn summarize(source: &str) -> Vec<FunctionSummary> {
+        summarize_all(source).1
+    }
+
+    fn summarize_all(source: &str) -> (Vec<ContractSummary>, Vec<FunctionSummary>) {
         let file = SourceFile {
             path: PathBuf::from("Vault.sol"),
             relative_path: PathBuf::from("Vault.sol"),
@@ -499,7 +746,7 @@ mod tests {
             bytes: 1,
             text: Some(source.to_string()),
         };
-        let (_, functions) = extract_contracts_and_functions(&ProjectModel {
+        extract_contracts_and_functions(&ProjectModel {
             root: PathBuf::from("."),
             project_type: crate::satori::types::ProjectType::Solidity,
             source_files: vec![file],
@@ -510,8 +757,162 @@ mod tests {
             package_json: None,
             remappings: None,
             detected_protocols: Vec::new(),
-        });
-        functions
+        })
+    }
+
+    #[test]
+    fn functions_in_a_multi_contract_file_are_attributed_to_their_own_contract() {
+        let source = "contract TokenA {\n\
+             \x20   mapping(address => uint256) public balanceOf;\n\
+             \x20   function transfer(address to, uint256 amount) external {}\n\
+             }\n\
+             contract TokenB {\n\
+             \x20   mapping(address => uint256) public balanceOf;\n\
+             \x20   function transfer(address to, uint256 amount) external {}\n\
+             }\n";
+        let (contracts, functions) = summarize_all(source);
+        assert_eq!(contracts.len(), 2);
+        assert_eq!(contracts[0].name, "TokenA");
+        assert_eq!(contracts[1].name, "TokenB");
+        assert_eq!(functions.len(), 2);
+        // Before the fix, extract_functions attributed every function in a
+        // multi-contract file to contracts.first() -- both of these would
+        // have been "TokenA::transfer(address,uint256)".
+        assert_eq!(functions[0].contract, "TokenA");
+        assert_eq!(functions[1].contract, "TokenB");
+        assert!(contracts[0].functions.contains(&functions[0].id));
+        assert!(contracts[1].functions.contains(&functions[1].id));
+        assert!(!contracts[0].functions.contains(&functions[1].id));
+    }
+
+    #[test]
+    fn a_closing_brace_inside_a_comment_or_string_does_not_corrupt_contract_spans() {
+        // The declaration body contains a `}` inside a line comment, a block
+        // comment, and a string literal before its real closing brace. A
+        // naive brace counter that doesn't strip comments/strings would close
+        // the contract early and misattribute `realFunction` to whatever
+        // comes next (or attribute it to no contract at all).
+        let source = "contract Tricky {\n\
+             \x20   // a comment with a stray } brace\n\
+             \x20   /* a block comment\n\
+             \x20      with a stray } brace */\n\
+             \x20   string constant NOTE = \"text with a stray } brace\";\n\
+             \x20   function realFunction() external {}\n\
+             }\n\
+             contract AfterTricky {\n\
+             \x20   function afterFunction() external {}\n\
+             }\n";
+        let (contracts, functions) = summarize_all(source);
+        assert_eq!(contracts.len(), 2);
+        assert_eq!(functions.len(), 2);
+        assert_eq!(functions[0].contract, "Tricky");
+        assert_eq!(functions[0].name, "realFunction");
+        assert_eq!(functions[1].contract, "AfterTricky");
+        assert_eq!(functions[1].name, "afterFunction");
+    }
+
+    #[test]
+    fn protocol_hints_recognize_erc20_bridge_staking_governance_perps_and_options() {
+        let (contracts, _) = summarize_all(
+            "contract PlainToken {\n\
+             \x20   mapping(address => uint256) public balanceOf;\n\
+             \x20   uint256 public totalSupply;\n\
+             \x20   function transfer(address to, uint256 amount) external {}\n\
+             }\n",
+        );
+        assert_eq!(contracts[0].protocol_hints, vec![ProtocolType::ERC20]);
+
+        let (contracts, _) = summarize_all(
+            "contract MessageBridge {\n\
+             \x20   mapping(bytes32 => bool) public processed;\n\
+             \x20   function finalize(bytes32 messageHash) external {}\n\
+             }\n",
+        );
+        assert_eq!(contracts[0].protocol_hints, vec![ProtocolType::Bridge]);
+
+        let (contracts, _) = summarize_all(
+            "contract RewardStaking {\n\
+             \x20   function stake(uint256 amount) external {}\n\
+             \x20   function unstake(uint256 amount) external {}\n\
+             \x20   uint256 public rewardRate;\n\
+             }\n",
+        );
+        assert_eq!(contracts[0].protocol_hints, vec![ProtocolType::Staking]);
+
+        let (contracts, _) = summarize_all(
+            "contract LiquidPool {\n\
+             \x20   function stake(uint256 amount) external {}\n\
+             \x20   function unstake(uint256 amount) external {}\n\
+             \x20   uint256 public exchangeRate;\n\
+             }\n",
+        );
+        assert_eq!(
+            contracts[0].protocol_hints,
+            vec![ProtocolType::Staking, ProtocolType::LiquidStaking]
+        );
+
+        let (contracts, _) = summarize_all(
+            "contract DAO {\n\
+             \x20   function propose(bytes calldata data) external {}\n\
+             \x20   uint256 public quorum;\n\
+             }\n",
+        );
+        assert_eq!(contracts[0].protocol_hints, vec![ProtocolType::Governance]);
+
+        let (contracts, _) = summarize_all(
+            "contract Perp {\n\
+             \x20   function openPosition(uint256 size) external {}\n\
+             \x20   uint256 public fundingRate;\n\
+             }\n",
+        );
+        assert_eq!(contracts[0].protocol_hints, vec![ProtocolType::Perps]);
+
+        let (contracts, _) = summarize_all(
+            "contract OptionBook {\n\
+             \x20   uint256 public strike;\n\
+             \x20   uint256 public expiry;\n\
+             \x20   function exercise() external {}\n\
+             }\n",
+        );
+        assert_eq!(contracts[0].protocol_hints, vec![ProtocolType::Options]);
+    }
+
+    #[test]
+    fn aggregate_protocol_hints_dedupes_across_contracts_and_falls_back_to_unknown() {
+        let token = ContractSummary {
+            name: "A".to_string(),
+            file: PathBuf::from("A.sol"),
+            protocol_hints: vec![ProtocolType::ERC20],
+            functions: Vec::new(),
+        };
+        let token_again = ContractSummary {
+            name: "B".to_string(),
+            file: PathBuf::from("B.sol"),
+            protocol_hints: vec![ProtocolType::ERC20],
+            functions: Vec::new(),
+        };
+        let bridge = ContractSummary {
+            name: "C".to_string(),
+            file: PathBuf::from("C.sol"),
+            protocol_hints: vec![ProtocolType::Bridge],
+            functions: Vec::new(),
+        };
+        let mut hints = aggregate_protocol_hints(&[token, token_again, bridge]);
+        hints.sort();
+        let mut expected = vec![ProtocolType::ERC20, ProtocolType::Bridge];
+        expected.sort();
+        assert_eq!(hints, expected);
+
+        let unknown_only = ContractSummary {
+            name: "D".to_string(),
+            file: PathBuf::from("D.sol"),
+            protocol_hints: vec![ProtocolType::Unknown],
+            functions: Vec::new(),
+        };
+        assert_eq!(
+            aggregate_protocol_hints(&[unknown_only]),
+            vec![ProtocolType::Unknown]
+        );
     }
 
     #[test]
