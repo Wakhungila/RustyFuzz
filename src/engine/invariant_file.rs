@@ -29,9 +29,23 @@
 //!   },
 //!   "invariants": [
 //!     { "name": "supplyMatchesBalances", "predicate": "totalSupply == sumBalances" }
+//!   ],
+//!   "temporal_constraints": [
+//!     { "id": "init-before-pause", "kind": "must_precede",
+//!       "functions": ["initialize()", "pause()"], "max_gap_blocks": null }
 //!   ]
 //! }
 //! ```
+//!
+//! `temporal_constraints` is optional (omit the array, or the whole file, and
+//! nothing changes) and independent of `invariants`/`symbols`: it feeds the
+//! fuzzer's `OrderingViolation` mutation strategy a list of
+//! `{id, kind, functions, max_gap_blocks}` ordering rules by canonical
+//! Solidity signature. For a `must_precede` rule the mutator deliberately
+//! tries to generate the forbidden ordering (call the second function before
+//! the first has ever run), since a fuzzer that only ever respects a
+//! declared ordering by construction can never find the bug where the
+//! target fails to *enforce* it.
 
 use anyhow::{anyhow, Context};
 use revm::primitives::Address;
@@ -41,6 +55,8 @@ use std::path::Path;
 use std::str::FromStr;
 
 use rustyfuzz_predicate::{BindingManifest, InvariantRegistry};
+
+use crate::engine::formal_spec::TemporalConstraint;
 
 /// One invariant: a name and a predicate over the file's symbols.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,6 +73,16 @@ pub struct InvariantFile {
     /// Shared symbol table, in the predicate layer's `RawBinding` shape.
     pub symbols: BTreeMap<String, rustyfuzz_predicate::RawBinding>,
     pub invariants: Vec<InvariantEntry>,
+    /// Ordering rules between the target's own functions (by canonical
+    /// Solidity signature, e.g. `"initialize()"`), fed to the fuzzer's
+    /// OrderingViolation mutation strategy so it deliberately tries to
+    /// generate the ordering the rule says should never happen -- a
+    /// coverage-guided fuzzer that only ever respects a declared ordering by
+    /// construction can never find the bug where the target fails to
+    /// *enforce* it. Optional and empty by default: omitting this array (or
+    /// the whole file) changes no behavior.
+    #[serde(default)]
+    pub temporal_constraints: Vec<TemporalConstraint>,
 }
 
 impl InvariantFile {
@@ -151,6 +177,25 @@ impl InvariantFile {
             return Err(anyhow!(
                 "invariant file declares no symbols; every predicate needs bound storage"
             ));
+        }
+        for constraint in &self.temporal_constraints {
+            if constraint.id.trim().is_empty() {
+                return Err(anyhow!("a temporal_constraints entry has an empty id"));
+            }
+            if constraint.functions.len() < 2 {
+                return Err(anyhow!(
+                    "temporal_constraints entry `{}` names {} function(s); an ordering \
+                     rule needs at least two to order",
+                    constraint.id,
+                    constraint.functions.len()
+                ));
+            }
+            if constraint.functions.iter().any(|f| f.trim().is_empty()) {
+                return Err(anyhow!(
+                    "temporal_constraints entry `{}` has an empty function name",
+                    constraint.id
+                ));
+            }
         }
         Ok(())
     }

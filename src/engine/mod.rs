@@ -5,6 +5,7 @@ pub mod attacker_harness;
 pub mod benchmark;
 pub mod bounded_search;
 pub mod bytecode_analysis;
+pub mod checkpoint;
 pub mod concolic;
 pub mod confirmation;
 pub mod dependency;
@@ -24,11 +25,10 @@ pub mod invariant_manifest;
 pub mod invariant_runtime;
 pub mod minimizer;
 pub mod sim_defi;
-// OrderingConstraintMutator is regression-tested but not exposed until formal
-// specs are deliberately routed into the active mutation pipeline.
-pub mod checkpoint;
-#[cfg(test)]
-mod ordering_mutations;
+// The ordering-violation mutator formerly staged here (test-only, never
+// wired into EvmMutator's dispatch) is now live as EvmMutator::ordering_violation
+// in src/evm/fuzz.rs, fed by TemporalConstraint entries from an invariant
+// file's optional `temporal_constraints` array (engine::invariant_file).
 pub mod promotion;
 pub mod proof;
 pub mod protocol_model;

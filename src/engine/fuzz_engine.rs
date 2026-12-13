@@ -2119,6 +2119,16 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                         }
                         d
                     })
+                    .with_temporal_constraints(
+                        config
+                            .predicate_invariants
+                            .as_deref()
+                            .and_then(|path| {
+                                crate::engine::invariant_file::InvariantFile::load(std::path::Path::new(path)).ok()
+                            })
+                            .map(|f| f.temporal_constraints)
+                            .unwrap_or_default(),
+                    )
                     .with_caller_pool(config
                         .foundry_bootstrap
                         .as_ref()
@@ -3626,6 +3636,16 @@ async fn run_single_process_campaign(
         }
         d
     })
+    .with_temporal_constraints(
+        config
+            .predicate_invariants
+            .as_deref()
+            .and_then(|path| {
+                crate::engine::invariant_file::InvariantFile::load(std::path::Path::new(path)).ok()
+            })
+            .map(|f| f.temporal_constraints)
+            .unwrap_or_default(),
+    )
     .with_caller_pool(
         config
             .foundry_bootstrap
