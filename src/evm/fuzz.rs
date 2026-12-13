@@ -2,6 +2,7 @@ use crate::common::types::SingletonTx;
 use crate::engine::concolic::{
     ConcolicHint, ConcolicHintStats, ConcolicRepairTarget, ConcolicSolver,
 };
+use crate::engine::formal_spec::TemporalConstraint;
 use crate::evm::registry::GlobalAccountRegistry;
 use alloy_dyn_abi::{DynSolType, DynSolValue};
 use hashlink::LruCache;
@@ -182,6 +183,12 @@ pub struct EvmMutator {
     /// +-1, so a call can hit "just under the reserve" instead of 1e24.
     value_dictionary: Vec<U256>,
     abi_target: Option<Address>,
+    /// Ordering rules the target's own invariant file (`--invariants`, see
+    /// `engine::invariant_file`) declared -- e.g. "initialize() must precede
+    /// pause()". Empty unless the loaded invariant file names any; the
+    /// OrderingViolation strategy is a no-op with none configured, so
+    /// targets without them pay no cost for this field's existence.
+    temporal_constraints: Vec<TemporalConstraint>,
 }
 
 /// Named mutation strategy buckets (attempt order fixed by probability table).
@@ -203,6 +210,7 @@ pub enum MutationStrategyKind {
     ReentrancyProbe,
     InputToState,
     UintHavoc,
+    OrderingViolation,
 }
 
 impl MutationStrategyKind {
@@ -225,6 +233,7 @@ impl MutationStrategyKind {
             MutationStrategyKind::ReentrancyProbe => "reentrancy_probe",
             MutationStrategyKind::InputToState => "i2s",
             MutationStrategyKind::UintHavoc => "uint_havoc",
+            MutationStrategyKind::OrderingViolation => "ordering_violation",
         }
     }
 }
@@ -292,6 +301,24 @@ where
             && matches!(
                 self.record_attempt(MutationStrategyKind::ReentrancyProbe)
                     .reentrancy_probe(rand, input, &mut metadata),
+                MutationResult::Mutated
+            )
+        {
+            self.testcase_metadata.insert(input, metadata);
+            return Ok(MutationResult::Mutated);
+        }
+
+        // OrderingViolation: ~2% probability, only when the target's invariant
+        // file (--invariants) named any temporal_constraints. Reorders a
+        // sequence to violate a declared must-precede rule (e.g. call
+        // pause() before initialize() actually ran) -- the fuzzer deliberately
+        // tries the thing the protocol is supposed to prevent, instead of
+        // only ever generating sequences that already respect it by chance.
+        if !self.temporal_constraints.is_empty()
+            && rand.below(NonZero::new(50).unwrap()) == 0
+            && matches!(
+                self.record_attempt(MutationStrategyKind::OrderingViolation)
+                    .ordering_violation(rand, input, &mut metadata),
                 MutationResult::Mutated
             )
         {
@@ -397,6 +424,7 @@ impl EvmMutator {
             flashloan: None,
             value_dictionary: Vec::new(),
             abi_target: None,
+            temporal_constraints: Vec::new(),
         }
     }
 
@@ -438,6 +466,7 @@ impl EvmMutator {
             flashloan: None,
             value_dictionary: Vec::new(),
             abi_target: None,
+            temporal_constraints: Vec::new(),
         }
     }
 
@@ -469,6 +498,15 @@ impl EvmMutator {
 
     pub fn with_attacker_harness(mut self, enabled: bool) -> Self {
         self.attacker_harness_enabled = enabled;
+        self
+    }
+
+    /// Ordering rules to try to violate (OrderingViolation strategy, below).
+    /// A no-op with an empty Vec, which is the default -- callers that don't
+    /// load an invariant file with `temporal_constraints` see no behavior
+    /// change at all.
+    pub fn with_temporal_constraints(mut self, constraints: Vec<TemporalConstraint>) -> Self {
+        self.temporal_constraints = constraints;
         self
     }
 
@@ -1246,6 +1284,68 @@ impl EvmMutator {
         MutationResult::Mutated
     }
 
+    /// Picks one of `self.temporal_constraints` at random and, for a
+    /// `MustPrecede`-shaped rule (`functions: [first, second, ...]`), swaps
+    /// `first` and `second` in the sequence if both are present and `first`
+    /// currently comes before `second` -- i.e. deliberately generates the
+    /// ordering the protocol's own invariant file says should never happen,
+    /// since a fuzzer that only ever respects declared orderings by
+    /// construction can never find the bug where the target fails to
+    /// *enforce* one. No-op (not just low-probability, but a real Skipped)
+    /// with no constraints configured, a single-tx sequence, or a constraint
+    /// naming fewer than two functions.
+    fn ordering_violation<R: Rand>(
+        &self,
+        rand: &mut R,
+        input: &mut EvmInput,
+        metadata: &mut EvmTestcaseMetadata,
+    ) -> MutationResult {
+        if input.txs.len() < 2 || self.temporal_constraints.is_empty() {
+            return MutationResult::Skipped;
+        }
+        let constraint_idx = match self.random_index(rand, self.temporal_constraints.len()) {
+            Some(i) => i,
+            None => return MutationResult::Skipped,
+        };
+        let constraint = &self.temporal_constraints[constraint_idx];
+        let [first, second, ..] = constraint.functions.as_slice() else {
+            return MutationResult::Skipped;
+        };
+        let Some(first_selector) = selector_for_function_name(first) else {
+            return MutationResult::Skipped;
+        };
+        let Some(second_selector) = selector_for_function_name(second) else {
+            return MutationResult::Skipped;
+        };
+        let first_pos = input
+            .txs
+            .iter()
+            .position(|tx| selector_for_calldata(&tx.input) == Some(first_selector));
+        let second_pos = input
+            .txs
+            .iter()
+            .position(|tx| selector_for_calldata(&tx.input) == Some(second_selector));
+        let (Some(pos1), Some(pos2)) = (first_pos, second_pos) else {
+            return MutationResult::Skipped;
+        };
+        if pos1 >= pos2 {
+            // Already violates (or ties) the declared ordering; nothing to do.
+            return MutationResult::Skipped;
+        }
+        input.txs.swap(pos1, pos2);
+        self.record_mutation(
+            metadata,
+            "ordering_violation",
+            Some(pos1),
+            Some(second_selector),
+            &format!(
+                "swapped {} and {} to violate declared ordering '{}'",
+                first, second, constraint.id
+            ),
+        );
+        MutationResult::Mutated
+    }
+
     fn value_boundary<R: Rand>(
         &self,
         rand: &mut R,
@@ -1560,6 +1660,22 @@ fn selector_for_calldata(calldata: &[u8]) -> Option<[u8; 4]> {
     Some(selector)
 }
 
+/// `keccak256(signature)[0..4]`, matching the convention every other selector
+/// computation in this codebase uses (e.g. `satori::analysis::ast`'s
+/// `selector_for_signature`). `name` is expected to be a canonical Solidity
+/// signature such as `"initialize()"` or `"transfer(address,uint256)"`, the
+/// same format `TemporalConstraint.functions` entries use (see
+/// `engine::invariant_file`'s schema doc).
+fn selector_for_function_name(name: &str) -> Option<[u8; 4]> {
+    if name.is_empty() {
+        return None;
+    }
+    let hash = revm::primitives::keccak256(name.as_bytes());
+    let mut selector = [0u8; 4];
+    selector.copy_from_slice(&hash[..4]);
+    Some(selector)
+}
+
 fn apply_concolic_hint(
     tx: &mut SingletonTx,
     hint: &crate::engine::concolic::ConcolicHint,
@@ -1775,8 +1891,132 @@ mod tests {
         CallKind, CallPhase, ComparisonOperand, SymbolicExpression, TaintSource, Waypoint,
     };
     use crate::engine::concolic::{ConcolicHint, ConcolicStrategy};
+    use crate::engine::formal_spec::{TemporalConstraint, TemporalConstraintKind};
     use libafl::mutators::MutationResult;
     use libafl_bolts::rands::RomuDuoJrRand;
+
+    fn tx_calling(signature: &str) -> SingletonTx {
+        let selector = selector_for_function_name(signature).expect("non-empty signature");
+        SingletonTx {
+            input: selector.to_vec(),
+            caller: Address::repeat_byte(0x11),
+            to: Address::repeat_byte(0xaa),
+            value: U256::ZERO,
+            is_victim: false,
+        }
+    }
+
+    fn must_precede(first: &str, second: &str) -> TemporalConstraint {
+        TemporalConstraint {
+            id: format!("{first}-before-{second}"),
+            kind: TemporalConstraintKind::MustPrecede,
+            functions: vec![first.to_string(), second.to_string()],
+            max_gap_blocks: None,
+        }
+    }
+
+    fn mutator_with_constraints(constraints: Vec<TemporalConstraint>) -> EvmMutator {
+        EvmMutator::new(
+            Arc::new(AbiRegistry::default()),
+            Arc::new(RwLock::new(GlobalAccountRegistry::default())),
+        )
+        .with_temporal_constraints(constraints)
+    }
+
+    #[test]
+    fn selector_for_function_name_matches_ast_selector_for_signature_convention() {
+        // Known Solidity signature -> selector pairs (the same convention
+        // satori::analysis::ast::selector_for_signature uses).
+        assert_eq!(
+            selector_for_function_name("transfer(address,uint256)"),
+            Some([0xa9, 0x05, 0x9c, 0xbb])
+        );
+        assert_eq!(selector_for_function_name(""), None);
+    }
+
+    #[test]
+    fn ordering_violation_is_a_noop_without_configured_constraints() {
+        let mutator = mutator_with_constraints(Vec::new());
+        let mut input = EvmInput::new(vec![tx_calling("initialize()"), tx_calling("pause()")], 0);
+        let mut metadata = EvmTestcaseMetadata::default();
+        let mut rand = RomuDuoJrRand::with_seed(1);
+        assert_eq!(
+            mutator.ordering_violation(&mut rand, &mut input, &mut metadata),
+            MutationResult::Skipped
+        );
+    }
+
+    #[test]
+    fn ordering_violation_is_a_noop_on_a_single_transaction_sequence() {
+        let mutator = mutator_with_constraints(vec![must_precede("initialize()", "pause()")]);
+        let mut input = EvmInput::new(vec![tx_calling("initialize()")], 0);
+        let mut metadata = EvmTestcaseMetadata::default();
+        let mut rand = RomuDuoJrRand::with_seed(1);
+        assert_eq!(
+            mutator.ordering_violation(&mut rand, &mut input, &mut metadata),
+            MutationResult::Skipped
+        );
+    }
+
+    #[test]
+    fn ordering_violation_swaps_a_sequence_that_currently_respects_the_rule() {
+        let mutator = mutator_with_constraints(vec![must_precede("initialize()", "pause()")]);
+        let mut input = EvmInput::new(vec![tx_calling("initialize()"), tx_calling("pause()")], 0);
+        let mut metadata = EvmTestcaseMetadata::default();
+        let mut rand = RomuDuoJrRand::with_seed(1);
+        assert_eq!(
+            mutator.ordering_violation(&mut rand, &mut input, &mut metadata),
+            MutationResult::Mutated
+        );
+        // pause() now comes before initialize(): exactly the ordering the
+        // declared rule says should never happen.
+        assert_eq!(
+            &input.txs[0].input[..4],
+            selector_for_function_name("pause()").unwrap().as_slice()
+        );
+        assert_eq!(
+            &input.txs[1].input[..4],
+            selector_for_function_name("initialize()")
+                .unwrap()
+                .as_slice()
+        );
+        assert_eq!(metadata.mutation_provenance.len(), 1);
+        assert_eq!(
+            metadata.mutation_provenance[0].strategy,
+            "ordering_violation"
+        );
+    }
+
+    #[test]
+    fn ordering_violation_skips_a_sequence_that_already_violates_the_rule() {
+        let mutator = mutator_with_constraints(vec![must_precede("initialize()", "pause()")]);
+        // pause() already before initialize() -- nothing to do.
+        let mut input = EvmInput::new(vec![tx_calling("pause()"), tx_calling("initialize()")], 0);
+        let mut metadata = EvmTestcaseMetadata::default();
+        let mut rand = RomuDuoJrRand::with_seed(1);
+        assert_eq!(
+            mutator.ordering_violation(&mut rand, &mut input, &mut metadata),
+            MutationResult::Skipped
+        );
+    }
+
+    #[test]
+    fn ordering_violation_skips_when_either_function_is_absent_from_the_sequence() {
+        let mutator = mutator_with_constraints(vec![must_precede("initialize()", "pause()")]);
+        let mut input = EvmInput::new(
+            vec![
+                tx_calling("initialize()"),
+                tx_calling("transfer(address,uint256)"),
+            ],
+            0,
+        );
+        let mut metadata = EvmTestcaseMetadata::default();
+        let mut rand = RomuDuoJrRand::with_seed(1);
+        assert_eq!(
+            mutator.ordering_violation(&mut rand, &mut input, &mut metadata),
+            MutationResult::Skipped
+        );
+    }
 
     #[test]
     fn structural_mutation_inserts_abi_valid_transaction_with_provenance() {
