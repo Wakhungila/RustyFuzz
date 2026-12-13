@@ -124,5 +124,21 @@ Use the generated `satori/runs/<run_id>/jobs/*.rustyfuzz.json` as a machine-read
 1. Add a direct RustyFuzz campaign adapter for `RustyFuzzJobSpec`.
 2. Replace more source heuristics with Slither or compiler AST data.
 3. Add SQLite memory after JSONL proves useful.
-4. Expand deterministic DeFi detectors for ERC4626, lending, AMM, governance, bridge, and upgradeability.
+4. ~~Expand deterministic DeFi detectors for ERC4626, lending, AMM, governance,
+   bridge, and upgradeability.~~ Done: `protocol_hints()` in
+   `src/satori/analysis/ast.rs` now also recognizes ERC20, Bridge, Staking,
+   LiquidStaking, Governance, Perps, and Options, and the two bugs that made
+   `detected_protocol_hints` show `["Unknown"]` on well-known patterns are
+   fixed: (a) hints used to be computed over the *whole file's* text, so
+   every contract in a multi-contract file shared one undifferentiated hint
+   set; they're now computed per contract, from that contract's own sliced
+   body (brace-matched, with comments and string-literal contents blanked
+   out first so a stray `{`/`}` inside one can't corrupt the span); (b) the
+   repo-level `detected_protocol_hints` field was set once to `[Unknown]`
+   during ingest, before any contract had been parsed, and nothing ever
+   updated it afterward -- it's now the real deduplicated union of every
+   contract's own hints (`aggregate_protocol_hints`), recomputed and
+   persisted back into `project.json` once static analysis runs. Remaining
+   gap: detection is still regex/keyword heuristics over source text, not
+   compiler AST or Slither data -- see item 2 above.
 5. Benchmark Satori on historical fixtures and track time-to-signal, cost-to-signal, false positives, and validated findings.
