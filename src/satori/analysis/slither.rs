@@ -47,7 +47,21 @@ pub fn run_slither_tool(
     let analysis_dir = run_dir.join("analysis");
     ensure_dir(&analysis_dir)?;
     let artifact = analysis_dir.join("slither.json");
-    let temporary = analysis_dir.join(format!(".slither.{}.tmp", Uuid::new_v4().simple()));
+    // The temporary artifact -- and crytic-compile's own `crytic-export/` cache
+    // directory, which Slither creates relative to its cwd as an ordinary side
+    // effect of compiling -- both land under the *project* root, not
+    // `analysis_dir`. A sandboxed run only gets one writable bind
+    // (`RUSTYFUZZ_SATORI_WRITABLE_ROOT`), and it has to be wherever Slither's
+    // own cwd is: with it pointed at `analysis_dir` instead, Slither's write of
+    // `crytic-export/` into its read-only-bound cwd failed with "Read-only
+    // file system" before producing any output at all, so Slither could never
+    // succeed in the sandbox regardless of whether it was installed and
+    // available. This mirrors the host-unsandboxed behavior real Slither users
+    // already see (crytic-export appearing in their own repo when they run
+    // `slither .` directly) rather than introducing a new capability.
+    let temporary = project
+        .root
+        .join(format!(".satori-slither.{}.tmp", Uuid::new_v4().simple()));
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -58,11 +72,24 @@ pub fn run_slither_tool(
         .arg("--json")
         .arg(&temporary)
         .current_dir(&project.root)
-        .env("RUSTYFUZZ_SATORI_WRITABLE_ROOT", &analysis_dir);
-    let output = with_temporary_cleanup(
-        run_bounded_external_command(&mut command, MAX_EXTERNAL_COMMAND_TIMEOUT)
-            .map_err(anyhow::Error::msg),
-        || cleanup_slither_temporary(&temporary),
+        .env("RUSTYFUZZ_SATORI_WRITABLE_ROOT", &project.root);
+    // Only clean up here if the command itself never ran (a spawn failure,
+    // not a nonzero exit) -- the temporary artifact must still exist for the
+    // read-back below. `with_temporary_cleanup` isn't used here because its
+    // `Ok` branch deletes the artifact unconditionally on success, which
+    // previously destroyed Slither's own output before this function ever
+    // got to read it back: Slither genuinely ran, wrote its `--json` file,
+    // and exited 0, and the next statement's `std::fs::symlink_metadata`
+    // then failed with ENOENT because the file it was about to inspect had
+    // just been deleted one line above. That bug was never exercised before
+    // Slither could actually succeed inside the sandbox (see the
+    // `temporary`/`RUSTYFUZZ_SATORI_WRITABLE_ROOT` fix above), which is also
+    // why it went unnoticed.
+    let output = run_bounded_external_command(&mut command, MAX_EXTERNAL_COMMAND_TIMEOUT).map_err(
+        |error| {
+            let _ = cleanup_slither_temporary(&temporary);
+            anyhow::Error::msg(error)
+        },
     )?;
     let persisted = with_temporary_cleanup(
         (|| -> SatoriResult<bool> {
@@ -254,5 +281,180 @@ mod tests {
         assert!(!rendered.contains(&path.to_string_lossy().to_string()));
         assert!(path.exists());
         std::fs::remove_dir(&path).unwrap();
+    }
+
+    // Regression coverage for two bugs found while wiring real Slither/Foundry
+    // cross-validation into CI (roadmap item 4): (1) this function's one
+    // writable bind has to be `project.root`, because crytic-compile creates
+    // its `crytic-export/` cache relative to Slither's own cwd as an ordinary
+    // side effect of compiling, not `analysis_dir`; and (2) the temporary
+    // `--json` artifact must still exist after a successful run so it can be
+    // read back -- an earlier version deleted it immediately on success,
+    // before ever reading it, via `with_temporary_cleanup`'s unconditional
+    // `Ok` branch. Both bugs were masked for as long as Slither could never
+    // actually succeed inside the sandbox at all. This fake-`slither` harness
+    // (mirroring `foundry_runner`'s `FakeForge`) exercises the full
+    // `run_slither_tool` path -- including the real `crytic-export/` write --
+    // through the test-only sandbox launcher so both stay caught without
+    // needing real bubblewrap in this environment.
+    #[cfg(unix)]
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    #[cfg(unix)]
+    static FAKE_SLITHER_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    #[cfg(unix)]
+    struct FakeSlither {
+        bin_dir: std::path::PathBuf,
+        old_path: Option<OsString>,
+        old_sandbox_launcher: Option<OsString>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    #[cfg(unix)]
+    impl FakeSlither {
+        fn install() -> SatoriResult<Self> {
+            let lock = FAKE_SLITHER_ENV_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .map_err(|_| anyhow::anyhow!("fake slither environment lock poisoned"))?;
+            let bin_dir = std::env::temp_dir().join(format!(
+                "rustyfuzz-satori-fake-slither-{}",
+                Uuid::new_v4().simple()
+            ));
+            let executable = bin_dir.join("slither");
+            let sandbox_launcher = bin_dir.join("sandbox-launcher");
+            std::fs::create_dir_all(&bin_dir)?;
+            // Writes a real crytic-export/ cache into its cwd, exactly as real
+            // Slither does, then writes its --json output to the last arg.
+            std::fs::write(
+                &executable,
+                r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then
+    echo "0.0.0-fake"
+    exit 0
+fi
+mkdir -p crytic-export
+echo '{}' > crytic-export/cache.json
+out="$3"
+echo '{"success": true, "error": null, "results": {"detectors": []}}' > "$out"
+exit 0
+"#,
+            )?;
+            let mut permissions = std::fs::metadata(&executable)?.permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&executable, permissions)?;
+            std::fs::write(
+                &sandbox_launcher,
+                "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"--\" ]; then shift; fi\nexec \"$@\"\n",
+            )?;
+            let mut permissions = std::fs::metadata(&sandbox_launcher)?.permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&sandbox_launcher, permissions)?;
+
+            let old_path = std::env::var_os("PATH");
+            let old_sandbox_launcher = std::env::var_os("RUSTYFUZZ_SATORI_SANDBOX_LAUNCHER");
+            let mut path_entries = vec![bin_dir.clone()];
+            if let Some(old_path) = old_path.as_ref() {
+                path_entries.extend(std::env::split_paths(old_path));
+            }
+            std::env::set_var("PATH", std::env::join_paths(path_entries)?);
+            std::env::set_var("RUSTYFUZZ_SATORI_SANDBOX_LAUNCHER", &sandbox_launcher);
+            Ok(Self {
+                bin_dir,
+                old_path,
+                old_sandbox_launcher,
+                _lock: lock,
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeSlither {
+        fn drop(&mut self) {
+            let restore = |name: &str, old_value: Option<OsString>| match old_value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            };
+            restore("PATH", self.old_path.take());
+            restore(
+                "RUSTYFUZZ_SATORI_SANDBOX_LAUNCHER",
+                self.old_sandbox_launcher.take(),
+            );
+            let _ = std::fs::remove_dir_all(&self.bin_dir);
+        }
+    }
+
+    #[cfg(unix)]
+    fn test_project(root: &Path) -> ProjectModel {
+        ProjectModel {
+            root: root.to_path_buf(),
+            project_type: crate::satori::types::ProjectType::Foundry,
+            source_files: Vec::new(),
+            test_files: Vec::new(),
+            docs: Vec::new(),
+            foundry_toml: Some(root.join("foundry.toml")),
+            hardhat_config: None,
+            package_json: None,
+            remappings: None,
+            detected_protocols: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_slither_succeeds_end_to_end_through_the_sandboxed_run_and_is_persisted() {
+        let _fake_slither = FakeSlither::install().unwrap();
+        let project_root = std::env::temp_dir().join(format!(
+            "rustyfuzz-satori-slither-project-{}",
+            Uuid::new_v4().simple()
+        ));
+        let run_dir = std::env::temp_dir().join(format!(
+            "rustyfuzz-satori-slither-run-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&project_root).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        let project = test_project(&project_root);
+        let result = run_slither_tool(&project, &run_dir, true).unwrap();
+
+        assert!(result.available, "slither should be reported as available");
+        assert!(
+            result.success,
+            "slither should have run to completion and been persisted"
+        );
+        let artifact_path = run_dir.join("analysis").join("slither.json");
+        assert_eq!(result.artifact.as_deref(), Some(artifact_path.as_path()));
+        let persisted = std::fs::read_to_string(&artifact_path).unwrap();
+        assert!(persisted.contains("\"success\":true"));
+        // crytic-compile's real side effect: a cache directory in the
+        // project's own cwd, not analysis_dir -- proves the writable bind
+        // was actually project.root, not somewhere Slither couldn't write to.
+        assert!(project_root.join("crytic-export/cache.json").exists());
+        // The temporary --json artifact must have been cleaned up afterward,
+        // not deleted before the read-back that populated `artifact_path`.
+        let leftover_temporaries: Vec<_> = std::fs::read_dir(&project_root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".satori-slither.")
+            })
+            .collect();
+        assert!(
+            leftover_temporaries.is_empty(),
+            "temporary artifact(s) left behind: {leftover_temporaries:?}"
+        );
+
+        std::fs::remove_dir_all(&project_root).unwrap();
+        std::fs::remove_dir_all(&run_dir).unwrap();
     }
 }

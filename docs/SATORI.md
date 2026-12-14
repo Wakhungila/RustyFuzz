@@ -142,3 +142,35 @@ Use the generated `satori/runs/<run_id>/jobs/*.rustyfuzz.json` as a machine-read
    gap: detection is still regex/keyword heuristics over source text, not
    compiler AST or Slither data -- see item 2 above.
 5. Benchmark Satori on historical fixtures and track time-to-signal, cost-to-signal, false positives, and validated findings.
+6. ~~Make Slither/Foundry cross-validation actually run in CI (bubblewrap
+   provisioning).~~ Done: a new `satori-external-analyzers` CI job installs
+   bubblewrap, Foundry, and Slither, opts in via
+   `RUSTYFUZZ_ALLOW_EXTERNAL_ANALYZERS=1`, and runs
+   `scripts/validate_satori_external_analyzers.py` against a dedicated
+   Foundry-compatible fixture
+   (`benchmarks/satori_external_analyzers/fixtures/vulnerable_vault`,
+   `benchmarks/historical/known_vulnerable` has no `foundry.toml`), asserting
+   `available: true` and `success: true` for both tools as a hard gate
+   failure, not the informational note the static-pipeline gate still
+   correctly uses for an environment that has neither tool. Getting this to
+   pass for the first time found Slither could never actually succeed inside
+   the sandbox at all, from two independent bugs in
+   `src/satori/analysis/slither.rs`, both only observable with a real
+   bubblewrap sandbox (a passthrough test-only launcher doesn't exercise
+   real `--ro-bind`/`--bind` semantics, which is why neither bug had unit
+   test coverage before): (a) the sandbox's one writable bind was pointed at
+   `analysis_dir`, but `crytic-compile` creates a `crytic-export/` cache
+   relative to Slither's own cwd (the project root) as an ordinary side
+   effect of compiling, so that write failed with "Read-only file system"
+   before Slither ever produced output -- the bind now points at
+   `project.root`, matching `run_foundry_tools`' existing pattern and real
+   Slither's real unsandboxed behavior; (b) the temporary `--json` artifact
+   was deleted immediately after a successful run, before the next step
+   ever read it back, via `with_temporary_cleanup`'s unconditional `Ok`
+   branch -- cleanup on the command-run step now only fires if the command
+   never ran at all, leaving the artifact for the read-back that follows.
+   `forge build`'s own on-demand solc download (`~/.svm`, or
+   `~/.local/share/svm` on a runner where `~/.svm` doesn't pre-exist) lives
+   outside the directories the sandbox binds by default, so the CI job
+   pre-warms it with one unsandboxed `forge build` and exposes it read-only
+   via `RUSTYFUZZ_SATORI_TOOLCHAIN_ROOTS`.

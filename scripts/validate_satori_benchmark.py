@@ -22,13 +22,16 @@ with at least one contract and at least one critical function.
 It also reports (informationally, never as a gate failure) whether the run's own
 `detected_protocol_hints` include anything other than "Unknown" for this known
 corpus, and whether the optional external-analyzer tool_runs (forge/slither) report
-`available`. Both are real, pre-existing gaps/environment facts, not new bugs this
-script introduces a fix for -- they're surfaced here so a human can decide whether to
-scope follow-up work on the static-detector heuristics (docs/SATORI.md's own "Expand
-deterministic DeFi detectors" next step) or on provisioning bubblewrap/Slither/Foundry
-in CI (satori's external-analyzer path refuses to run without bubblewrap present --
-a deliberate fail-closed security choice, not a bug -- so forge/slither being
-`available: false` here is expected and not a failure in any environment lacking it).
+`available`. The protocol-hints note is a real, pre-existing gap this script doesn't
+fix -- surfaced here so a human can scope follow-up work on the static-detector
+heuristics (docs/SATORI.md's own "Expand deterministic DeFi detectors" next step).
+forge/slither being `available: false` here is likewise expected and not a failure:
+`benchmarks/historical/known_vulnerable` has no `foundry.toml`, this job never opts
+in via `RUSTYFUZZ_ALLOW_EXTERNAL_ANALYZERS`, and satori's external-analyzer path
+refuses to run at all without bubblewrap present (a deliberate fail-closed security
+choice, not a bug). The dedicated, CI-provisioned version of that check -- where
+`available: false` or `success: false` for either tool *is* a hard gate failure -- is
+`scripts/validate_satori_external_analyzers.py`, run by a separate CI job.
 
 Run after `cargo build --release --locked --bin rusty-fuzz`.
 """

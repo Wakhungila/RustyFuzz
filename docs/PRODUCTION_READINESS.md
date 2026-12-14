@@ -104,9 +104,22 @@ scripts/verify-release-artifacts.sh              # if cutting a tagged release
 2. **Historical captures:** Audius and Euler remain inconclusive until the
    missing fork-state captures and required state slots are available and
    predicates are bound.
-3. **External analyzer path:** Satori's no-LLM static ingest has a CI smoke
+3. ~~**External analyzer path:** Satori's no-LLM static ingest has a CI smoke
    gate, but its bubblewrap-contained Slither/Foundry execution path has not
-   been demonstrated end-to-end in CI.
+   been demonstrated end-to-end in CI.~~ Fixed: a dedicated
+   `satori-external-analyzers` CI job now installs bubblewrap, Foundry, and
+   Slither, opts in via `RUSTYFUZZ_ALLOW_EXTERNAL_ANALYZERS=1`, and gates
+   (`scripts/validate_satori_external_analyzers.py`) on both tools reporting
+   `available: true` and `success: true` through the real sandbox against a
+   dedicated Foundry fixture. Getting there for the first time surfaced two
+   real, independent bugs that had made Slither unable to succeed inside the
+   sandbox at all -- not just "needs bubblewrap" -- fixed in
+   `src/satori/analysis/slither.rs`: a writable-bind mismatch (the one
+   writable sandbox path must be `project.root`, where `crytic-compile`
+   creates its cache as an ordinary side effect of compiling, not
+   `analysis_dir`) and a temporary artifact deleted immediately on success,
+   before the next step ever read it back. See `docs/SATORI.md`'s "Next
+   Steps" item 6 for the full writeup.
 4. **Broader comparison:** the current Daedaluzz head-to-head still shows a
    material search gap versus ItyFuzz; see
    [BENCHMARK_VS_ITYFUZZ.md](BENCHMARK_VS_ITYFUZZ.md). No parity or superiority
