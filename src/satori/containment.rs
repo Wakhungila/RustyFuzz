@@ -384,8 +384,25 @@ fn wrap_with_bwrap(
         .arg("--symlink")
         .arg("usr/lib")
         .arg("/lib")
-        .arg("--symlink")
-        .arg("usr/lib64")
+        // `/lib64` holds the ELF dynamic-linker interpreter
+        // (`ld-linux-x86-64.so.2`) that every dynamically linked binary
+        // names in its `PT_INTERP` header. On Fedora/RHEL-family hosts
+        // (usr-merged with a real `/usr/lib64`) a `--symlink usr/lib64
+        // /lib64` is equivalent to binding it. On Debian/Ubuntu-family
+        // hosts -- including GitHub Actions' `ubuntu-latest` runner --
+        // there is no `/usr/lib64` at all: `/lib64` is its own real,
+        // unmerged top-level directory holding just that one symlink. A
+        // `--symlink usr/lib64 /lib64` there produces a dangling symlink
+        // inside the sandbox, so the loader can't be found and `execve()`
+        // on *any* dynamically linked binary fails with ENOENT -- which
+        // looks identical to the binary itself being missing (the error
+        // `forge`/`slither` --version checks saw: "failed to execute
+        // forge: No such file or directory", even though `forge` was
+        // right there in a bound directory). `--ro-bind-try` binds the
+        // host's real `/lib64` directly when one exists and is silently
+        // a no-op otherwise, which is correct on both families.
+        .arg("--ro-bind-try")
+        .arg("/lib64")
         .arg("/lib64")
         .arg("--proc")
         .arg("/proc")
@@ -662,5 +679,54 @@ mod tests {
     #[test]
     fn sandbox_launcher_must_be_absolute() {
         assert!(validate_launcher(PathBuf::from("relative-sandbox")).is_err());
+    }
+
+    /// Regression test for a bug where `--symlink usr/lib64 /lib64` left
+    /// `/lib64` dangling inside the sandbox on Debian/Ubuntu-family hosts
+    /// -- including GitHub Actions' `ubuntu-latest` runner -- which have
+    /// no `/usr/lib64` at all (that layout is a Fedora/RHEL-family
+    /// assumption; Debian/Ubuntu keep `/lib64` as its own real, unmerged
+    /// top-level directory holding just the ELF interpreter symlink).
+    /// Every dynamically linked binary's `PT_INTERP` names
+    /// `/lib64/ld-linux-x86-64.so.2`; with it unreachable, `execve()`
+    /// failed with ENOENT for *any* real binary, indistinguishable from
+    /// the binary itself being missing -- exactly the "forge/slither is
+    /// not installed" symptom this was mistaken for in CI.
+    ///
+    /// Plain `/usr/bin/true` (or `/bin/true`) is a real, dynamically
+    /// linked ELF with no other dependencies, so running it through the
+    /// real sandbox construction is a direct test of interpreter
+    /// resolution -- unlike the `FakeForge`/`FakeSlither` helpers used
+    /// elsewhere in this crate, which are POSIX shell scripts and so
+    /// never exercise ELF loading at all.
+    #[test]
+    fn bwrap_sandbox_can_execute_a_real_dynamically_linked_binary() {
+        let Some(launcher) = [PathBuf::from("/usr/bin/bwrap"), PathBuf::from("/bin/bwrap")]
+            .into_iter()
+            .find(|path| path.exists())
+        else {
+            eprintln!("skipping: bubblewrap is not installed on this host");
+            return;
+        };
+        let Some(true_binary) = [PathBuf::from("/usr/bin/true"), PathBuf::from("/bin/true")]
+            .into_iter()
+            .find(|path| path.exists())
+        else {
+            eprintln!("skipping: no /usr/bin/true or /bin/true on this host");
+            return;
+        };
+
+        let mut command = Command::new(&true_binary);
+        wrap_with_bwrap(&mut command, launcher, ExternalContainmentLimits::default())
+            .expect("constructing the bwrap invocation should not fail");
+        let status = command
+            .status()
+            .expect("spawning the sandboxed command should not fail");
+        assert!(
+            status.success(),
+            "a real dynamically linked binary must run inside the sandbox \
+             (if this fails with an exec error, /lib64 is probably \
+             unreachable inside the sandbox again)"
+        );
     }
 }

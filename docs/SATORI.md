@@ -173,4 +173,49 @@ Use the generated `satori/runs/<run_id>/jobs/*.rustyfuzz.json` as a machine-read
    `~/.local/share/svm` on a runner where `~/.svm` doesn't pre-exist) lives
    outside the directories the sandbox binds by default, so the CI job
    pre-warms it with one unsandboxed `forge build` and exposes it read-only
-   via `RUSTYFUZZ_SATORI_TOOLCHAIN_ROOTS`.
+   via `RUSTYFUZZ_SATORI_TOOLCHAIN_ROOTS`. Getting the real CI job (as
+   opposed to local reproduction) to pass then found two more bugs, neither
+   catchable locally because both are specific to the real GitHub Actions
+   `ubuntu-latest` runner image and to real ELF/Python binaries rather than
+   the shell-script test doubles used elsewhere: (c) GitHub's
+   `ubuntu-latest` image is Ubuntu 26.04, which (like every Debian/Ubuntu
+   release, unlike Fedora/RHEL) restricts unprivileged user namespaces via
+   AppArmor by default (`kernel.apparmor_restrict_unprivileged_userns=1`)
+   -- exactly the mechanism `bwrap` itself relies on without being
+   setuid-root, so `bwrap` was installed but still couldn't construct a
+   sandbox at all; the CI job now lifts this with
+   `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` and
+   verifies sandbox construction directly as its own step. (d)
+   `wrap_with_bwrap()` in `src/satori/containment.rs` made `/lib64` --
+   where every dynamically linked ELF's `PT_INTERP` names
+   `ld-linux-x86-64.so.2` -- reachable with `--symlink usr/lib64 /lib64`,
+   which assumes a Fedora/RHEL-style usr-merge where `/usr/lib64` is real;
+   Debian/Ubuntu (including this runner) has no `/usr/lib64` at all, so
+   that symlink was dangling inside the sandbox and *every* dynamically
+   linked binary's `execve()` failed with ENOENT -- indistinguishable from
+   the binary itself being missing, which is exactly what `forge`'s
+   `available: false` looked like until the diagnostic improvement below
+   surfaced the real `prlimit: failed to execute forge: No such file or
+   directory`. Fixed by `--ro-bind-try /lib64 /lib64` (binds the host's
+   real `/lib64` when one exists; a silent no-op otherwise), with a new
+   regression test
+   (`bwrap_sandbox_can_execute_a_real_dynamically_linked_binary` in
+   `containment.rs`) that runs plain `/usr/bin/true` through the real,
+   non-test sandbox construction -- the `FakeForge`/`FakeSlither` shell
+   scripts used elsewhere never exercised ELF interpreter resolution, so
+   this bug had no coverage before. (e) Slither's own `available: false`
+   had a different cause: `pip install` with no active virtualenv installs
+   into the PEP 668 "user scheme", so `slither-analyzer`'s actual package
+   lives at `$HOME/.local/lib/pythonX.Y/site-packages/slither` -- a
+   directory separate from the `slither` entry script's own directory
+   (which the sandbox already binds automatically), so the sandboxed
+   `slither --version` failed with `ModuleNotFoundError: No module named
+   'slither'`. Fixed by adding `$HOME/.local` to the CI job's
+   `RUSTYFUZZ_SATORI_TOOLCHAIN_ROOTS`. Diagnosing (d) and (e) at all
+   required first changing `tool_available()` (`foundry.rs`, and its
+   inline equivalent in `slither.rs`) from a bare bool/fixed string into a
+   `Result<(), String>` that surfaces the real reason -- a missing binary,
+   a non-zero exit, a timeout, or (as here) the sandbox failing to run the
+   tool at all -- as `ToolRun.stderr_snippet`, since the fixed string
+   "forge/slither is not installed or not on PATH" made every one of these
+   very different failures look identical.

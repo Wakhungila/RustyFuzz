@@ -359,9 +359,19 @@ jobs:
         # read-only to the sandboxed run in the next step.
         run: forge build --root benchmarks/satori_external_analyzers/fixtures/vulnerable_vault
       - name: Run Satori external-analyzer gate
+        # $HOME/.local covers more than its bin/ directory (which
+        # extra_read_only_binds already reaches on its own, by resolving
+        # the `slither` entry script and binding its parent directory):
+        # `pip install` with no venv active installs into the
+        # PEP 668 "user scheme", putting the actual slither-analyzer
+        # package at $HOME/.local/lib/pythonX.Y/site-packages/slither --
+        # a *different* directory the entry script's own bind doesn't
+        # cover. Without it, the sandboxed `slither --version` failed
+        # with "ModuleNotFoundError: No module named 'slither'", which
+        # looked identical to slither not being installed at all.
         run: |
           export RUSTYFUZZ_ALLOW_EXTERNAL_ANALYZERS=1
-          export RUSTYFUZZ_SATORI_TOOLCHAIN_ROOTS="$HOME/.svm:$HOME/.local/share/svm:$HOME/.solc-select"
+          export RUSTYFUZZ_SATORI_TOOLCHAIN_ROOTS="$HOME/.svm:$HOME/.local:$HOME/.solc-select"
           python3 scripts/validate_satori_external_analyzers.py
       - name: Upload external-analyzer evidence
         if: always()
