@@ -329,6 +329,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap
+          # Ubuntu 23.10+ (this runner image is 26.04) restricts unprivileged
+          # user namespaces via AppArmor by default
+          # (kernel.apparmor_restrict_unprivileged_userns=1) -- exactly the
+          # mechanism bwrap itself relies on without being setuid-root.
+          # Without lifting it, bwrap is installed but still can't actually
+          # construct a sandbox here, and src/satori/containment.rs's
+          # fail-closed design then (correctly) reports every external tool
+          # as unavailable with no further detail -- which looks identical
+          # to "forge/slither aren't installed" rather than "bwrap can't run
+          # here", so this is verified directly below rather than assumed.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all -- /bin/true
+          echo "bwrap sandbox construction verified on this runner"
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
       - name: Install Slither
