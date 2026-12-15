@@ -34,7 +34,7 @@ pub fn run_foundry_tools(
             artifact: None,
         }]);
     }
-    if !tool_available("forge") {
+    if let Err(reason) = tool_available("forge") {
         return Ok(vec![ToolRun {
             tool: "forge".to_string(),
             command: "forge build".to_string(),
@@ -42,7 +42,7 @@ pub fn run_foundry_tools(
             success: false,
             exit_code: None,
             stdout_snippet: String::new(),
-            stderr_snippet: "forge is not installed or not on PATH".to_string(),
+            stderr_snippet: reason,
             artifact: None,
         }]);
     }
@@ -62,12 +62,31 @@ fn skipped_tool_run(tool: &str, command: &str, reason: &str) -> ToolRun {
     }
 }
 
-fn tool_available(tool: &str) -> bool {
+/// `Ok(())` if `<tool> --version` ran and exited successfully; `Err(reason)`
+/// otherwise, where `reason` is a short, redacted diagnostic of *why* --
+/// genuinely missing from `PATH`, present but the sandbox itself couldn't be
+/// constructed (e.g. bubblewrap missing, or present but unable to create a
+/// user namespace -- see `src/satori/containment.rs`), or present but the
+/// version check itself exited non-zero or timed out. These look identical
+/// from the caller's side as a plain bool, which previously made "tool isn't
+/// installed" indistinguishable from "the sandbox can't run on this host at
+/// all" -- a real diagnosability gap found provisioning this path in CI for
+/// the first time (see `docs/SATORI.md`'s "Next Steps" item 6).
+fn tool_available(tool: &str) -> Result<(), String> {
     let mut command = Command::new(tool);
     command.arg("--version");
-    run_bounded_external_command(&mut command, MAX_EXTERNAL_COMMAND_TIMEOUT)
-        .map(|output| output.status.success() && !output.timed_out)
-        .unwrap_or(false)
+    match run_bounded_external_command(&mut command, MAX_EXTERNAL_COMMAND_TIMEOUT) {
+        Ok(output) if output.status.success() && !output.timed_out => Ok(()),
+        Ok(output) if output.timed_out => Err(format!("{tool} --version timed out")),
+        Ok(output) => Err(format!(
+            "{tool} --version exited {:?}: {}",
+            output.status.code(),
+            snippet(&output.stderr)
+        )),
+        Err(error) => Err(format!(
+            "{tool} is not installed, not on PATH, or the sandbox could not run it: {error}"
+        )),
+    }
 }
 
 fn run_tool(tool: &str, args: &[&str], cwd: &Path) -> SatoriResult<ToolRun> {

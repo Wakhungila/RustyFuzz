@@ -29,10 +29,27 @@ pub fn run_slither_tool(
     }
     let mut version_command = Command::new("slither");
     version_command.arg("--version");
-    if !run_bounded_external_command(&mut version_command, MAX_EXTERNAL_COMMAND_TIMEOUT)
-        .map(|output| output.status.success() && !output.timed_out)
-        .unwrap_or(false)
-    {
+    // See `foundry.rs`'s equivalent check for why this surfaces the real
+    // underlying reason rather than one fixed string: "genuinely missing
+    // from PATH" and "present, but the sandbox itself couldn't run it" (e.g.
+    // bubblewrap missing, or present but unable to construct a user
+    // namespace) previously looked identical from here, which made
+    // provisioning this path in CI for the first time (docs/SATORI.md's
+    // "Next Steps" item 6) harder to diagnose than it needed to be.
+    let version_result =
+        match run_bounded_external_command(&mut version_command, MAX_EXTERNAL_COMMAND_TIMEOUT) {
+            Ok(output) if output.status.success() && !output.timed_out => Ok(()),
+            Ok(output) if output.timed_out => Err("slither --version timed out".to_string()),
+            Ok(output) => Err(format!(
+                "slither --version exited {:?}: {}",
+                output.status.code(),
+                redact_external_output(&output.stderr, MAX_EXTERNAL_OUTPUT_BYTES)
+            )),
+            Err(error) => Err(format!(
+                "slither is not installed, not on PATH, or the sandbox could not run it: {error}"
+            )),
+        };
+    if let Err(reason) = version_result {
         return Ok(ToolRun {
             tool: "slither".to_string(),
             command: "slither . --json <run>/analysis/slither.json".to_string(),
@@ -40,7 +57,7 @@ pub fn run_slither_tool(
             success: false,
             exit_code: None,
             stdout_snippet: String::new(),
-            stderr_snippet: "slither is not installed or not on PATH".to_string(),
+            stderr_snippet: reason,
             artifact: None,
         });
     }
