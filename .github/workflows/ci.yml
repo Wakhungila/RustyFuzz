@@ -358,6 +358,52 @@ jobs:
         # that once, unsandboxed, here, then expose the now-populated cache
         # read-only to the sandboxed run in the next step.
         run: forge build --root benchmarks/satori_external_analyzers/fixtures/vulnerable_vault
+      - name: Debug -- reproduce wrap_with_bwrap's exact invocation by hand
+        # Temporary diagnostic: the real forge/slither --version failures
+        # ('prlimit: failed to execute forge: No such file or directory')
+        # didn't go away after fixing the /lib64 dangling-symlink bug, so
+        # something about the real GitHub-hosted runner's environment is
+        # still different from local reproduction. Reconstructing
+        # wrap_with_bwrap()'s exact bwrap invocation by hand, with strace,
+        # gets a ground-truth answer directly from this runner instead of
+        # guessing further. Remove this step once the gate passes.
+        run: |
+          set -x
+          sudo apt-get install -y strace
+          echo "--- forge resolution on the host ---"
+          command -v forge
+          readlink -f "$(command -v forge)"
+          file "$(command -v forge)"
+          ldd "$(command -v forge)" || true
+          echo "--- /lib64 on the host ---"
+          ls -la /lib64 2>&1 || echo "/lib64 does not exist"
+          ls -la /usr/lib64 2>&1 || echo "/usr/lib64 does not exist"
+          readlink -f /lib64/ld-linux-x86-64.so.2 2>&1 || true
+          FORGE_DIR="$(dirname "$(readlink -f "$(command -v forge)")")"
+          echo "--- manual bwrap invocation, forge dir = $FORGE_DIR ---"
+          strace -f -e trace=execve -o /tmp/bwrap-strace.log \
+            bwrap --die-with-parent \
+              --unshare-user --unshare-pid --unshare-uts --unshare-ipc --unshare-cgroup --unshare-net \
+              --dir /home --dir /root --dir /tmp --dir /run --dir /var --dir /opt --dir /mnt --dir /media \
+              --ro-bind /usr /usr \
+              --dir /etc \
+              --ro-bind /etc/ssl /etc/ssl \
+              --ro-bind /etc/alternatives /etc/alternatives \
+              --ro-bind /etc/passwd /etc/passwd \
+              --ro-bind /etc/group /etc/group \
+              --ro-bind /etc/nsswitch.conf /etc/nsswitch.conf \
+              --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
+              --ro-bind /etc/ld.so.conf /etc/ld.so.conf \
+              --symlink usr/bin /bin \
+              --symlink usr/lib /lib \
+              --ro-bind-try /lib64 /lib64 \
+              --proc /proc \
+              --dev /dev \
+              --ro-bind "$FORGE_DIR" "$FORGE_DIR" \
+              -- /usr/bin/prlimit --as=4294967296 --nproc=256 --fsize=4194304 -- forge --version \
+            || echo "manual bwrap invocation failed with exit $?"
+          echo "--- strace of the manual invocation ---"
+          cat /tmp/bwrap-strace.log || true
       - name: Run Satori external-analyzer gate
         # $HOME/.local covers more than its bin/ directory (which
         # extra_read_only_binds already reaches on its own, by resolving
