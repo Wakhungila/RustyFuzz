@@ -114,20 +114,45 @@ pub fn run_slither_tool(
             anyhow::Error::msg(error)
         },
     )?;
+    // Slither's own exit code encodes whether it *found issues*, not
+    // whether it ran successfully: by default (without `--fail-none`) it
+    // exits nonzero whenever any detector fires, which is the routine,
+    // interesting case for exactly the inputs Satori feeds it -- a real
+    // vulnerable contract, as confirmed directly in CI: Slither compiled
+    // the fixture, ran all 93 detectors, correctly found the intended
+    // `reentrancy-eth` finding on `VulnerableVault.withdraw`, and still
+    // exited 255 purely because that finding existed. Gating success on
+    // `output.status.success()` here used to mean Satori's own
+    // cross-validation against Slither could never report success
+    // against a genuinely vulnerable contract -- precisely the one case
+    // that matters most. What actually indicates a successful run is
+    // simply whether Slither left behind a parseable, appropriately
+    // sized JSON artifact at the path given to `--json`, which this
+    // checks independent of the exit code. Each fallible step below
+    // degrades to "no usable artifact" (`Ok(false)`) rather than a hard
+    // error, since a genuine Slither crash that wrote nothing is as
+    // unexceptional, from this function's perspective, as one that wrote
+    // something unparseable.
     let persisted = with_temporary_cleanup(
         (|| -> SatoriResult<bool> {
-            if !output.status.success() {
+            let Ok(metadata) = std::fs::symlink_metadata(&temporary) else {
                 return Ok(false);
-            }
-            let metadata = std::fs::symlink_metadata(&temporary)?;
+            };
             if metadata.file_type().is_symlink() || !metadata.is_file() {
                 return Ok(false);
             }
             let mut bytes = Vec::new();
-            let mut file = std::fs::File::open(&temporary)?;
-            file.by_ref()
+            let Ok(mut file) = std::fs::File::open(&temporary) else {
+                return Ok(false);
+            };
+            if file
+                .by_ref()
                 .take((MAX_EXTERNAL_ARTIFACT_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)?;
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                return Ok(false);
+            }
             if bytes.len() > MAX_EXTERNAL_ARTIFACT_BYTES {
                 return Ok(false);
             }
@@ -146,7 +171,7 @@ pub fn run_slither_tool(
         || cleanup_slither_temporary(&temporary),
     )?;
     let mut stderr_snippet = redact_external_output(&output.stderr, MAX_EXTERNAL_OUTPUT_BYTES);
-    if output.status.success() && !persisted {
+    if !persisted {
         stderr_snippet.push_str("\n[slither artifact omitted: invalid or oversized output]");
     }
     if output.timed_out {
@@ -156,8 +181,7 @@ pub fn run_slither_tool(
         tool: "slither".to_string(),
         command: format!("slither . --json {}", artifact.display()),
         available: true,
-        success: output.status.success() && !output.timed_out && persisted,
-
+        success: !output.timed_out && persisted,
         exit_code: output.status.code(),
         stdout_snippet: redact_external_output(&output.stdout, MAX_EXTERNAL_OUTPUT_BYTES),
         stderr_snippet,
@@ -341,6 +365,17 @@ mod tests {
     #[cfg(unix)]
     impl FakeSlither {
         fn install() -> SatoriResult<Self> {
+            Self::install_with_exit_code(0)
+        }
+
+        /// `exit_code` lets a test reproduce Slither's own real convention:
+        /// it exits nonzero whenever any detector finds something, by
+        /// design, independent of whether the run itself succeeded --
+        /// confirmed directly in CI, where Slither correctly found a real
+        /// `reentrancy-eth` finding and still exited 255 purely because
+        /// that finding existed. A fake `slither` that writes a valid
+        /// artifact but exits nonzero reproduces exactly that shape.
+        fn install_with_exit_code(exit_code: u8) -> SatoriResult<Self> {
             let lock = FAKE_SLITHER_ENV_LOCK
                 .get_or_init(|| Mutex::new(()))
                 .lock()
@@ -353,21 +388,24 @@ mod tests {
             let sandbox_launcher = bin_dir.join("sandbox-launcher");
             std::fs::create_dir_all(&bin_dir)?;
             // Writes a real crytic-export/ cache into its cwd, exactly as real
-            // Slither does, then writes its --json output to the last arg.
+            // Slither does, then writes its --json output to the last arg,
+            // then exits with the code this test asked for.
             std::fs::write(
                 &executable,
-                r#"#!/bin/sh
+                format!(
+                    r#"#!/bin/sh
 set -eu
-if [ "${1:-}" = "--version" ]; then
+if [ "${{1:-}}" = "--version" ]; then
     echo "0.0.0-fake"
     exit 0
 fi
 mkdir -p crytic-export
-echo '{}' > crytic-export/cache.json
+echo '{{}}' > crytic-export/cache.json
 out="$3"
-echo '{"success": true, "error": null, "results": {"detectors": []}}' > "$out"
-exit 0
-"#,
+echo '{{"success": true, "error": null, "results": {{"detectors": []}}}}' > "$out"
+exit {exit_code}
+"#
+                ),
             )?;
             let mut permissions = std::fs::metadata(&executable)?.permissions();
             permissions.set_mode(0o755);
@@ -476,6 +514,55 @@ exit 0
             leftover_temporaries.is_empty(),
             "temporary artifact(s) left behind: {leftover_temporaries:?}"
         );
+
+        std::fs::remove_dir_all(&project_root).unwrap();
+        std::fs::remove_dir_all(&run_dir).unwrap();
+    }
+
+    /// Regression test for a bug this CI branch actually hit: against a
+    /// real, genuinely vulnerable fixture, real Slither correctly
+    /// compiled, analyzed, and found a real `reentrancy-eth` finding --
+    /// and exited 255 purely because that finding existed, which is
+    /// Slither's own documented, intentional convention (exit nonzero
+    /// when any detector fires, absent `--fail-none`). `run_slither_tool`
+    /// used to gate `success` (and even whether it attempted to read the
+    /// artifact at all) on `output.status.success()`, which meant Satori's
+    /// cross-validation against Slither could never report success
+    /// against exactly the inputs that matter most: contracts with real
+    /// findings. This reproduces that shape with a fake `slither` that
+    /// writes a valid artifact but exits 255, and asserts the tool run is
+    /// still reported as successful with the artifact persisted.
+    #[cfg(unix)]
+    #[test]
+    fn fake_slither_exiting_nonzero_for_findings_is_still_reported_as_a_successful_run() {
+        let _fake_slither = FakeSlither::install_with_exit_code(255).unwrap();
+        let project_root = std::env::temp_dir().join(format!(
+            "rustyfuzz-satori-slither-nonzero-project-{}",
+            Uuid::new_v4().simple()
+        ));
+        let run_dir = std::env::temp_dir().join(format!(
+            "rustyfuzz-satori-slither-nonzero-run-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&project_root).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        let project = test_project(&project_root);
+        let result = run_slither_tool(&project, &run_dir, true).unwrap();
+
+        assert!(result.available, "slither should be reported as available");
+        assert_eq!(result.exit_code, Some(255));
+        assert!(
+            result.success,
+            "a nonzero exit caused only by real findings must not be \
+             reported as a failed run, or Satori could never cross-validate \
+             against a genuinely vulnerable contract"
+        );
+        let artifact_path = run_dir.join("analysis").join("slither.json");
+        assert_eq!(result.artifact.as_deref(), Some(artifact_path.as_path()));
+        assert!(std::fs::read_to_string(&artifact_path)
+            .unwrap()
+            .contains("\"success\":true"));
 
         std::fs::remove_dir_all(&project_root).unwrap();
         std::fs::remove_dir_all(&run_dir).unwrap();

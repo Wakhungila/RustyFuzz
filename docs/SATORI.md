@@ -285,4 +285,25 @@ Use the generated `satori/runs/<run_id>/jobs/*.rustyfuzz.json` as a machine-read
    bought nothing worth losing Slither's own output over. This bug had
    been latent since the very first version of this function and was
    only ever reachable once (c) through (g) let Slither get far enough to
-   succeed and actually try to write its result.
+   succeed and actually try to write its result. (i) One more, surfaced
+   by that same real run: even with (h) fixed, the gate still failed,
+   because `run_slither_tool` gated both `success` and whether it even
+   attempted to read the artifact back on `output.status.success()`.
+   Slither's own documented convention is to exit nonzero whenever any
+   detector finds something (absent `--fail-none`) -- independent of
+   whether the run itself succeeded -- and the fixture's whole purpose is
+   a real, intentional reentrancy bug, so Slither correctly found it and
+   exited 255 purely because of that finding. Gating success on the exit
+   code meant Satori's own cross-validation against Slither could never
+   report success against exactly the inputs that matter most: contracts
+   with real findings. Fixed by basing `persisted`/`success` solely on
+   whether a parseable, appropriately sized JSON artifact was actually
+   written, independent of the exit code, with each fallible read/parse
+   step degrading to "no usable artifact" rather than a hard pipeline
+   error. A new regression test
+   (`fake_slither_exiting_nonzero_for_findings_is_still_reported_as_a_successful_run`)
+   reproduces the shape directly: a fake `slither` that writes a valid
+   artifact but exits 255, asserting the tool run is still reported
+   successful. Like (f) and (h), this had no coverage before, since the
+   `FakeSlither` test double always exited 0 until this test gave it a
+   way not to.
