@@ -76,13 +76,19 @@ pub fn run_slither_tool(
     // available. This mirrors the host-unsandboxed behavior real Slither users
     // already see (crytic-export appearing in their own repo when they run
     // `slither .` directly) rather than introducing a new capability.
+    // Deliberately *not* pre-created: Slither's own `--json <path>` writer
+    // refuses to write to a path that already exists ("... exists already,
+    // the overwrite is prevented"), which is a genuine Slither safety
+    // feature against a human accidentally clobbering an existing file --
+    // confirmed in a real CI run, where Slither otherwise ran and found
+    // the expected finding correctly, but exited non-zero at the very
+    // last step because this path had already been reserved with an
+    // eagerly created empty placeholder file. A `Uuid::new_v4()` name is
+    // collision-proof enough on its own that reserving it ahead of time
+    // buys nothing worth losing Slither's own output for.
     let temporary = project
         .root
         .join(format!(".satori-slither.{}.tmp", Uuid::new_v4().simple()));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
     let mut command = Command::new("slither");
     command
         .arg(".")

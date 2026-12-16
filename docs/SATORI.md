@@ -266,4 +266,23 @@ Use the generated `satori/runs/<run_id>/jobs/*.rustyfuzz.json` as a machine-read
    *own*, separate sandboxed invocation. Fixed by adding `$HOME/.foundry`
    (not just `$HOME/.foundry/bin`, for the same symlink reason as (f)) to
    the CI job's `RUSTYFUZZ_SATORI_TOOLCHAIN_ROOTS`, which every sandboxed
-   invocation binds unconditionally.
+   invocation binds unconditionally. (h) With (g) fixed, Slither then ran
+   completely successfully for the first time -- it compiled the fixture
+   via `forge`, analyzed it with all 93 detectors, and found exactly the
+   intended `reentrancy-eth` finding on `VulnerableVault.withdraw` -- but
+   the gate run still failed, now with a nonzero exit *after* that output:
+   "`.satori-slither.<uuid>.tmp` exists already, the overwrite is
+   prevented". This was a genuine bug in `run_slither_tool` itself, not
+   anything CI- or environment-specific: it pre-created the `--json`
+   output path as an empty placeholder file (via `create_new(true)`) to
+   reserve a unique name before invoking Slither, but Slither's own
+   `--json` writer refuses to overwrite a path that already exists --
+   correct behavior on Slither's part, guarding against a human
+   accidentally clobbering an existing file, but fatal here since this
+   tool created the very file Slither then refused to touch. Fixed by not
+   pre-creating the path at all: a `Uuid::new_v4()` name is already
+   collision-proof enough that reserving it atomically ahead of time
+   bought nothing worth losing Slither's own output over. This bug had
+   been latent since the very first version of this function and was
+   only ever reachable once (c) through (g) let Slither get far enough to
+   succeed and actually try to write its result.
