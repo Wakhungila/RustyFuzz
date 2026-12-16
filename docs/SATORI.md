@@ -218,4 +218,41 @@ Use the generated `satori/runs/<run_id>/jobs/*.rustyfuzz.json` as a machine-read
    a non-zero exit, a timeout, or (as here) the sandbox failing to run the
    tool at all -- as `ToolRun.stderr_snippet`, since the fixed string
    "forge/slither is not installed or not on PATH" made every one of these
-   very different failures look identical.
+   very different failures look identical. (f) Even with (c), (d) and (e)
+   fixed, `forge --version` still failed identically in CI
+   (`prlimit: failed to execute forge: No such file or directory`), and
+   slither -- whose own module import now worked -- failed the same way
+   trying to shell out to `forge` itself. Reconstructing
+   `wrap_with_bwrap()`'s exact invocation by hand in CI with
+   `strace -f -e trace=execve` found the real cause: `foundryup` installs
+   `forge` as a *symlink* at `~/.foundry/bin/forge` pointing into a
+   separate, versioned directory
+   (`~/.foundry/versions/foundry-rs/foundry/<version>/forge`).
+   `resolve_program_on_host` canonicalizes (follows the symlink) to find
+   the right directory to bind, which is correct -- but `wrap_with_bwrap`
+   then executed the *bare, unresolved* `"forge"` name, which the
+   sandboxed process has to find by searching `PATH`, and `PATH` points
+   at `~/.foundry/bin` -- a directory that was never bound (only the
+   *canonicalized target's* parent, the versions directory, was). The
+   strace showed `execve()` failing with ENOENT on every single `PATH`
+   entry in turn, including the real `~/.foundry/bin/forge`, since none
+   of those directories exist in the sandbox's view at all --
+   indistinguishable from the tool being missing. Fixed by executing the
+   already-resolved absolute path directly instead of the bare name,
+   sidestepping `PATH` search inside the sandbox entirely so a symlink
+   crossing into an unbound directory can no longer matter. A second
+   regression test
+   (`bwrap_sandbox_can_execute_a_tool_installed_as_a_symlink_into_another_directory`
+   in `containment.rs`) reproduces the exact layout (a fake tool
+   symlinked from one directory into a binary that actually lives in
+   another) and would have caught this; like (d)'s test, it had no
+   coverage before because the `FakeForge`/`FakeSlither` test doubles
+   install their fake tool as a plain file directly on `PATH`, never as a
+   symlink elsewhere. With (c) through (f) all fixed, the CI job's two
+   real bugs found while building on real infrastructure (d and f) are
+   both specific to things no amount of local reproduction with test
+   doubles could have surfaced -- a real GitHub-hosted runner's exact
+   distro layout, and a real Foundry install's exact on-disk layout --
+   which is exactly why this item's work kept finding a *new* failure
+   each time the previous one was fixed, rather than going green in one
+   pass.

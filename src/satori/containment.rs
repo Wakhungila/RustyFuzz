@@ -315,8 +315,32 @@ fn wrap_with_bwrap(
     // installed correctly. Binding the directory that holds the resolved
     // binary — plus any toolchain roots the operator names explicitly —
     // keeps the sandbox tight while making the tool usable.
+    //
+    // `resolve_program_on_host` *canonicalizes* the resolved path, which
+    // follows symlinks. `foundryup` installs `forge` as a symlink at
+    // `~/.foundry/bin/forge` pointing into a separate, versioned directory
+    // (`~/.foundry/versions/foundry-rs/foundry/<version>/forge`) -- a real
+    // install layout, confirmed directly against a real `foundryup`
+    // install, not a hypothetical. Binding only the *canonicalized*
+    // target's parent (the versions directory) while still executing the
+    // bare `"forge"` name below -- which the sandboxed process would have
+    // to find by searching `PATH`, where it lives at `~/.foundry/bin`, a
+    // directory that was never bound -- meant the binary could never be
+    // found inside the sandbox at all: `execve()` tried every `PATH`
+    // entry, including the real `~/.foundry/bin/forge`, and got ENOENT
+    // for each one, since none of those directories exist in the
+    // sandbox's view. This is indistinguishable from the tool being
+    // missing, and is exactly the error `forge`/`slither --version` saw
+    // in CI ("prlimit: failed to execute forge: No such file or
+    // directory"), confirmed by reproducing bwrap's own invocation by
+    // hand with `strace -f -e trace=execve` against a real Foundry
+    // install. The fix below -- executing the resolved absolute path
+    // directly instead of the bare name -- sidesteps `PATH` search inside
+    // the sandbox entirely, so a symlink crossing into an unbound
+    // directory can no longer matter.
+    let resolved_program = resolve_program_on_host(&program);
     let mut extra_read_only_binds = Vec::new();
-    if let Some(resolved) = resolve_program_on_host(&program) {
+    if let Some(resolved) = resolved_program.as_ref() {
         if let Some(parent) = resolved.parent() {
             if !is_already_bound(parent, current_dir.as_deref(), writable_root.as_deref()) {
                 extra_read_only_binds.push(parent.to_path_buf());
@@ -423,6 +447,20 @@ fn wrap_with_bwrap(
             wrapped.arg("--bind").arg(writable_root).arg(writable_root);
         }
     }
+    // Execute the host-resolved absolute path directly rather than the
+    // bare program name -- see the long comment above `resolved_program`
+    // for why: relying on a `PATH` search *inside* the sandbox silently
+    // breaks whenever the resolved binary is a symlink into a directory
+    // other than the one found on `PATH` (as `forge` is, under a real
+    // Foundry install). Falling back to the original, unresolved program
+    // value keeps this working for anything already given as a path
+    // `resolve_program_on_host` couldn't canonicalize (nonexistent on the
+    // host, e.g. a test fixture resolved purely through the sandboxed
+    // launcher itself) rather than failing closed before the sandbox even
+    // gets a chance to try it.
+    let exec_program = resolved_program
+        .map(PathBuf::into_os_string)
+        .unwrap_or(program);
     wrapped
         .arg("--")
         .arg("/usr/bin/prlimit")
@@ -430,7 +468,7 @@ fn wrap_with_bwrap(
         .arg(format!("--nproc={}", limits.max_processes))
         .arg(format!("--fsize={}", limits.output_bytes))
         .arg("--")
-        .arg(program)
+        .arg(exec_program)
         .args(args);
     if let Some(current_dir) = current_dir {
         wrapped.current_dir(current_dir);
@@ -728,5 +766,82 @@ mod tests {
              (if this fails with an exec error, /lib64 is probably \
              unreachable inside the sandbox again)"
         );
+    }
+
+    /// Regression test for the bug this branch's CI run actually hit:
+    /// `foundryup` installs `forge` as a symlink at `~/.foundry/bin/forge`
+    /// pointing into a *separate*, versioned directory
+    /// (`~/.foundry/versions/foundry-rs/foundry/<version>/forge`).
+    /// `resolve_program_on_host` canonicalizes (follows the symlink) to
+    /// find what directory to bind, which is correct, but
+    /// `wrap_with_bwrap` used to then execute the *bare, unresolved*
+    /// program name, which the sandboxed process has to find by searching
+    /// `PATH` -- and `PATH` points at `~/.foundry/bin`, a directory that
+    /// was never bound (only its *canonicalized target's* parent was).
+    /// `execve()` therefore failed with ENOENT on every `PATH` entry,
+    /// including the real `~/.foundry/bin/forge`, since none of those
+    /// directories exist in the sandbox's view -- indistinguishable from
+    /// the tool being missing, and exactly the
+    /// "prlimit: failed to execute forge: No such file or directory"
+    /// seen in CI (confirmed there with `strace -f -e trace=execve`
+    /// against the real Foundry install). The fix executes the resolved
+    /// absolute path directly, sidestepping `PATH` search inside the
+    /// sandbox entirely.
+    ///
+    /// This constructs the identical symlink-across-directories layout
+    /// with a fake `forge`, passed to `Command::new` as an absolute path
+    /// so `resolve_program_on_host` canonicalizes it directly without
+    /// touching the process's real `PATH` -- unlike the `FakeForge`/
+    /// `FakeSlither` test helpers elsewhere in this crate, so this needs
+    /// none of their `PATH`-mutation locking.
+    #[test]
+    fn bwrap_sandbox_can_execute_a_tool_installed_as_a_symlink_into_another_directory() {
+        let Some(launcher) = [PathBuf::from("/usr/bin/bwrap"), PathBuf::from("/bin/bwrap")]
+            .into_iter()
+            .find(|path| path.exists())
+        else {
+            eprintln!("skipping: bubblewrap is not installed on this host");
+            return;
+        };
+
+        let unique = format!(
+            "rustyfuzz-satori-symlink-regression-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let bin_dir = root.join("bin");
+        let real_dir = root.join("versions").join("1.0.0");
+        fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+        fs::create_dir_all(&real_dir).expect("create fake versions dir");
+        let real_tool = real_dir.join("tool");
+        fs::write(&real_tool, b"#!/bin/sh\necho ran-fine\n").expect("write fake tool");
+        let mut permissions = fs::metadata(&real_tool)
+            .expect("stat fake tool")
+            .permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(0o755);
+        }
+        fs::set_permissions(&real_tool, permissions).expect("make fake tool executable");
+        let symlinked_tool = bin_dir.join("tool");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_tool, &symlinked_tool).expect("symlink fake tool");
+
+        let mut command = Command::new(&symlinked_tool);
+        wrap_with_bwrap(&mut command, launcher, ExternalContainmentLimits::default())
+            .expect("constructing the bwrap invocation should not fail");
+        let output = command
+            .output()
+            .expect("spawning the sandboxed command should not fail");
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            output.status.success(),
+            "a tool installed as a symlink into another directory must still run \
+             inside the sandbox; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ran-fine");
     }
 }
