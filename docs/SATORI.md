@@ -255,4 +255,15 @@ Use the generated `satori/runs/<run_id>/jobs/*.rustyfuzz.json` as a machine-read
    distro layout, and a real Foundry install's exact on-disk layout --
    which is exactly why this item's work kept finding a *new* failure
    each time the previous one was fixed, rather than going green in one
-   pass.
+   pass. (g) One more, after (f): with forge's own `--version` check
+   passing, slither's gate run still failed, now with
+   "Cannot execute `forge`, is it installed and in PATH?" from inside
+   slither's own Foundry-platform support (`crytic-compile`), which
+   shells out to `forge config --json` as a plain Python `subprocess`
+   call *from inside the already-sandboxed slither process* -- not
+   through `wrap_with_bwrap()` at all, so `forge`'s directory was never
+   bound as a side effect of resolving `forge` the way it is for forge's
+   *own*, separate sandboxed invocation. Fixed by adding `$HOME/.foundry`
+   (not just `$HOME/.foundry/bin`, for the same symlink reason as (f)) to
+   the CI job's `RUSTYFUZZ_SATORI_TOOLCHAIN_ROOTS`, which every sandboxed
+   invocation binds unconditionally.

@@ -369,9 +369,25 @@ jobs:
         # cover. Without it, the sandboxed `slither --version` failed
         # with "ModuleNotFoundError: No module named 'slither'", which
         # looked identical to slither not being installed at all.
+        #
+        # $HOME/.foundry is needed for a different reason: Slither's own
+        # Foundry-platform support (crytic-compile) shells out to
+        # `forge config --json` *from inside* the already-sandboxed
+        # slither process, as a plain subprocess -- not through
+        # rusty-fuzz's own sandbox construction at all, so `forge`'s
+        # directory is never bound as a side effect of resolving `forge`
+        # the way it is for forge's *own* sandboxed invocation. Without
+        # this, that subprocess call failed with "Cannot execute forge,
+        # is it installed and in PATH?", even after forge's own
+        # `--version` check (a separate, correctly-bound invocation)
+        # started passing. The whole `.foundry` directory is named, not
+        # just `.foundry/bin`, because `forge` is installed there as a
+        # symlink into `.foundry/versions/.../forge` (see
+        # docs/SATORI.md item 6(f)): binding only `bin/` would leave that
+        # symlink dangling inside this sandbox too.
         run: |
           export RUSTYFUZZ_ALLOW_EXTERNAL_ANALYZERS=1
-          export RUSTYFUZZ_SATORI_TOOLCHAIN_ROOTS="$HOME/.svm:$HOME/.local:$HOME/.solc-select"
+          export RUSTYFUZZ_SATORI_TOOLCHAIN_ROOTS="$HOME/.svm:$HOME/.local:$HOME/.solc-select:$HOME/.foundry"
           python3 scripts/validate_satori_external_analyzers.py
       - name: Upload external-analyzer evidence
         if: always()
