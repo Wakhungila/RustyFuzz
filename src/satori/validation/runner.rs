@@ -171,7 +171,7 @@ pub async fn validate_jobs_async(
                 " Foundry PoC was generated, but no executable exploit assertion was run.",
             );
         }
-        enforce_exploit_assertion_rule(hypothesis, &mut verdict, &poc);
+        enforce_exploit_assertion_rule(&mut verdict, &poc);
         pocs.push(poc);
         verdicts.push(verdict);
     }
@@ -195,11 +195,7 @@ pub async fn validate_jobs_async(
 /// treated as High or Critical. Such a finding must have an executable
 /// assertion that actually failed on the exploit. Otherwise it is downgraded
 /// to a plausibility signal and the report cannot present it as validated.
-fn enforce_exploit_assertion_rule(
-    _hypothesis: &VulnerabilityHypothesis,
-    verdict: &mut ValidationVerdict,
-    poc: &FoundryPocSpec,
-) {
+fn enforce_exploit_assertion_rule(verdict: &mut ValidationVerdict, poc: &FoundryPocSpec) {
     let validated = matches!(
         verdict.status,
         ValidationStatus::ValidatedLocal

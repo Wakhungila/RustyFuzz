@@ -1328,9 +1328,7 @@ async fn run_fuzz_campaign_with_cancellation_inner(
     let run_nonce = Uuid::new_v4().to_string();
     let multi_worker_checkpoint = config.hardened_defi.checkpoint.is_some()
         && !config.hardened_defi.single_process
-        && campaign_cores(config.cores.as_ref())
-            .map(|cores| cores.ids.len() > 1)
-            .unwrap_or(false);
+        && campaign_cores(config.cores.as_ref()).is_ok_and(|cores| cores.ids.len() > 1);
     // Multi-worker campaigns keep one resumable checkpoint shard per worker so
     // each worker restores and publishes its own state without lock contention.
     let checkpoint_session = if multi_worker_checkpoint {
@@ -2975,12 +2973,14 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                     execution_timeout,
                 )?;
 
-                let capture = |state: &EvmCampaignState,
-                               feedback: &EvmCoverageFeedback,
-                               scheduler: &RustyFuzzScheduler|
-                 -> anyhow::Result<_> {
+                let publish_checkpoint = |session: &mut super::checkpoint::CheckpointSession,
+                                          state: &EvmCampaignState,
+                                          feedback: &EvmCoverageFeedback,
+                                          scheduler: &RustyFuzzScheduler|
+                 -> Result<(), libafl::Error> {
                     let saved = super::checkpoint::Checkpoint {
-                        state: postcard::to_stdvec(state)?,
+                        state: postcard::to_stdvec(state)
+                            .map_err(|error| libafl::Error::unknown(error.to_string()))?,
                         feedback: feedback.clone(),
                         // SAFETY: the shared-memory allocation is readable and exactly `MAP_SIZE` bytes.
                         raw_coverage: unsafe {
@@ -3003,32 +3003,41 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                     };
                     let mut corpus_ids = Vec::new();
                     for id in state.corpus().ids() {
-                        let testcase = state.corpus().get(id)?.borrow();
-                        let input = testcase
-                            .input()
-                            .as_ref()
-                            .ok_or_else(|| anyhow::anyhow!("checkpoint corpus input not loaded"))?;
-                        anyhow::ensure!(
-                            snapshot_corpus
-                                .read()
-                                .snapshots
-                                .contains_key(&input.base_snapshot_id),
-                            "checkpoint corpus references missing snapshot"
-                        );
+                        let testcase = state
+                            .corpus()
+                            .get(id)
+                            .map_err(|error| libafl::Error::unknown(error.to_string()))?
+                            .borrow();
+                        let input = testcase.input().as_ref().ok_or_else(|| {
+                            libafl::Error::unknown("checkpoint corpus input not loaded")
+                        })?;
+                        if !snapshot_corpus
+                            .read()
+                            .snapshots
+                            .contains_key(&input.base_snapshot_id)
+                        {
+                            return Err(libafl::Error::unknown(
+                                "checkpoint corpus references missing snapshot",
+                            ));
+                        }
                         corpus_ids.push(input.semantic_input_hash());
                     }
-                    Ok((saved, corpus_ids, feedback.checkpoint_coverage().to_vec()))
+                    session
+                        .publish(
+                            &saved,
+                            corpus_ids,
+                            feedback.checkpoint_coverage().to_vec(),
+                            worker_resumed,
+                        )
+                        .map_err(|error| libafl::Error::unknown(error.to_string()))
                 };
                 if let Some(session) = checkpoint_session.as_mut() {
-                    let (saved, ids, coverage) = capture(
+                    publish_checkpoint(
+                        session,
                         &state,
                         fuzzer.feedback(),
                         HasScheduler::<EvmInput, EvmCampaignState>::scheduler(&fuzzer),
-                    )
-                    .map_err(|error| libafl::Error::unknown(error.to_string()))?;
-                    session
-                        .publish(&saved, ids, coverage, worker_resumed)
-                        .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                    )?;
                 }
                 if config.max_execs.is_some() || config.duration_secs.is_some() {
                     log::info!(
@@ -3047,15 +3056,12 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                              fuzzer.fuzz_one(&mut stages, &mut executor, &mut state, &mut manager)?;
                         if let Some(session) = checkpoint_session.as_mut() {
                             if session.due(budget.reserved()) || budget.exhausted() {
-                                let (saved, ids, coverage) = capture(
+                                publish_checkpoint(
+                                    session,
                                     &state,
                                     fuzzer.feedback(),
                                     HasScheduler::<EvmInput, EvmCampaignState>::scheduler(&fuzzer),
-                                )
-                                .map_err(|error| libafl::Error::unknown(error.to_string()))?;
-                                session
-                                    .publish(&saved, ids, coverage, worker_resumed)
-                                    .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                                )?;
                             }
                         }
                         log_bounded_campaign_progress(
@@ -3080,32 +3086,26 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                              &mut state,
                              &mut manager,
                          )?;
-                        if let Some(session) = checkpoint_session.as_mut() {
+                                                if let Some(session) = checkpoint_session.as_mut() {
                             if session.due(budget.reserved()) {
-                                let (saved, ids, coverage) = capture(
+                                publish_checkpoint(
+                                    session,
                                     &state,
                                     fuzzer.feedback(),
                                     HasScheduler::<EvmInput, EvmCampaignState>::scheduler(&fuzzer),
-                                )
-                                .map_err(|error| libafl::Error::unknown(error.to_string()))?;
-                                session
-                                    .publish(&saved, ids, coverage, worker_resumed)
-                                    .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                                )?;
                             }
                         }
-                     }
-                 }
+                    }
+                }
 
                 if let Some(session) = checkpoint_session.as_mut() {
-                    let (saved, ids, coverage) = capture(
+                    publish_checkpoint(
+                        session,
                         &state,
                         fuzzer.feedback(),
                         HasScheduler::<EvmInput, EvmCampaignState>::scheduler(&fuzzer),
-                    )
-                    .map_err(|error| libafl::Error::unknown(error.to_string()))?;
-                    session
-                        .publish(&saved, ids, coverage, worker_resumed)
-                        .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                    )?;
                 }
 
                   let worker_state = if campaign_cancellation

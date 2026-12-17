@@ -244,7 +244,7 @@ pub fn maybe_run_forge_test(
     if rpc_url.is_some_and(|value| !value.trim().is_empty()) && !cfg!(test) {
         return Ok(ToolRun {
             tool: "forge".to_string(),
-            command: forge_display_command(Path::new(&match_path), rpc_url),
+            command: forge_display_command(Path::new(&match_path)),
             available: false,
             success: false,
             exit_code: None,
@@ -259,7 +259,7 @@ pub fn maybe_run_forge_test(
             Err(error) => {
                 return Ok(ToolRun {
                     tool: "forge".to_string(),
-                    command: forge_display_command(Path::new(&match_path), None),
+                    command: forge_display_command(Path::new(&match_path)),
                     available: false,
                     success: false,
                     exit_code: None,
@@ -274,7 +274,7 @@ pub fn maybe_run_forge_test(
         },
         None => None,
     };
-    let command = forge_display_command(Path::new(&match_path), rpc_url);
+    let command = forge_display_command(Path::new(&match_path));
     let mut version_command = Command::new("forge");
     version_command.arg("--version").current_dir(&project_root);
     let version = run_bounded_external_command(&mut version_command, MAX_EXTERNAL_COMMAND_TIMEOUT);
@@ -465,7 +465,7 @@ fn timeout_snippet(output: BoundedCommandOutput) -> String {
     snippet
 }
 
-fn forge_display_command(match_path: &Path, _rpc_url: Option<&str>) -> String {
+fn forge_display_command(match_path: &Path) -> String {
     format!("forge test --match-path {}", match_path.display())
 }
 
@@ -829,10 +829,7 @@ esac
 
     #[test]
     fn forge_command_never_contains_rpc_url_or_credential() {
-        let command = forge_display_command(
-            Path::new("foundry_poc/Test.t.sol"),
-            Some("https://8.8.8.8/v1?apikey=secret"),
-        );
+        let command = forge_display_command(Path::new("foundry_poc/Test.t.sol"));
         assert!(!command.contains("8.8.8.8"));
         assert!(!command.contains("secret"));
         assert!(!command.contains("--fork-url"));

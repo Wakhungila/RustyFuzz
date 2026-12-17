@@ -3,11 +3,12 @@ use crate::satori::fsutil::{
     canonical_run_dir_path, ensure_dir, reject_symlink_components, sha256_hex, write_text_in_run,
 };
 use crate::satori::types::{AttackStep, FoundryPocSpec, RustyFuzzJobSpec, VulnerabilityHypothesis};
-use crate::satori::validation::sequence_resolver::default_attacker;
+use crate::satori::validation::sequence_resolver::{
+    default_attacker, normalize_calldata, resolve_address,
+};
 use revm::primitives::{Address, U256};
 use serde::Serialize;
 use std::path::Path;
-use std::str::FromStr;
 use uuid::Uuid;
 
 const MAX_HYPOTHESIS_DATA_BYTES: usize = 16_384;
@@ -75,9 +76,7 @@ pub fn generate_foundry_poc(
         format!(
             "Resolved attack steps embedded in the test: {} of {}.",
             rendered.resolved_steps,
-            job.map(|job| job.sequence_template.len())
-                .filter(|len| *len > 0)
-                .unwrap_or(hypothesis.attack_sequence.len())
+            selected_steps(hypothesis, job).len()
         ),
     ];
     if rendered.executable_assertion {
@@ -123,10 +122,6 @@ fn render_poc(
         anyhow::bail!("hypothesis summary exceeds the fixed PoC data limit");
     }
     let escaped_data = escape_sol_string(&hypothesis_data)?;
-    let total_steps = job
-        .map(|job| job.sequence_template.len())
-        .filter(|len| *len > 0)
-        .unwrap_or(hypothesis.attack_sequence.len());
 
     let Some(steps) = resolve_steps(hypothesis, job) else {
         return Ok(RenderedPoc {
@@ -208,18 +203,24 @@ fn render_poc(
     Ok(RenderedPoc {
         content,
         executable_assertion: true,
-        resolved_steps: total_steps.min(steps.len()),
+        resolved_steps: steps.len(),
     })
+}
+
+fn selected_steps<'a>(
+    hypothesis: &'a VulnerabilityHypothesis,
+    job: Option<&'a RustyFuzzJobSpec>,
+) -> &'a [AttackStep] {
+    job.map(|job| job.sequence_template.as_slice())
+        .filter(|steps| !steps.is_empty())
+        .unwrap_or(&hypothesis.attack_sequence)
 }
 
 fn resolve_steps(
     hypothesis: &VulnerabilityHypothesis,
     job: Option<&RustyFuzzJobSpec>,
 ) -> Option<Vec<ResolvedStep>> {
-    let steps: &[AttackStep] = job
-        .map(|job| job.sequence_template.as_slice())
-        .filter(|steps| !steps.is_empty())
-        .unwrap_or(&hypothesis.attack_sequence);
+    let steps = selected_steps(hypothesis, job);
     if steps.is_empty() {
         return None;
     }
@@ -243,7 +244,11 @@ fn resolve_steps(
         if target == Address::ZERO {
             return None;
         }
-        let calldata = step.calldata_hint.as_deref().and_then(normalize_calldata)?;
+        let calldata = step
+            .calldata_hint
+            .as_deref()
+            .and_then(normalize_calldata)
+            .and_then(|value| value.strip_prefix("0x").map(str::to_string))?;
         let value = match step.value_hint.as_deref() {
             Some(raw) => parse_value(raw)?,
             None => U256::ZERO,
@@ -294,35 +299,7 @@ fn is_generic_attacker(value: &str) -> bool {
 }
 
 fn parse_address(value: &str) -> Option<Address> {
-    let trimmed = value.trim();
-    Address::from_str(trimmed)
-        .ok()
-        .filter(|address| *address != Address::ZERO)
-        .or_else(|| {
-            // Accept a role plus an embedded address, matching the sequence resolver.
-            let start = trimmed.find("0x")?;
-            let candidate = trimmed[start..].chars().take(42).collect::<String>();
-            Address::from_str(&candidate)
-                .ok()
-                .filter(|address| *address != Address::ZERO)
-        })
-}
-
-fn normalize_calldata(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    let hex_part = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))?;
-    if hex_part.len() < 8 || hex_part.len() % 2 != 0 {
-        return None;
-    }
-    if !hex_part
-        .chars()
-        .all(|character| character.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    Some(hex_part.to_ascii_lowercase())
+    resolve_address(value).filter(|address| *address != Address::ZERO)
 }
 
 fn parse_value(value: &str) -> Option<U256> {

@@ -78,7 +78,7 @@ fn resolve_step(step: &AttackStep, context: &ResolverContext<'_>) -> Option<Atta
 }
 
 /// Parses an address, or extracts the first address embedded in free text.
-fn resolve_address(text: &str) -> Option<Address> {
+pub(crate) fn resolve_address(text: &str) -> Option<Address> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -130,7 +130,7 @@ fn resolve_calldata(step: &AttackStep, context: &ResolverContext<'_>) -> Option<
 }
 
 /// Accepts only concrete hex payloads of at least one selector word.
-fn normalize_calldata(value: &str) -> Option<String> {
+pub(crate) fn normalize_calldata(value: &str) -> Option<String> {
     let trimmed = value.trim();
     let hex_part = trimmed
         .strip_prefix("0x")
