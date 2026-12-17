@@ -92,6 +92,7 @@ struct Fixture {
 /// cost, which is exactly what the review's first finding claims dominates.
 fn fixture(extra_accounts: usize, slots_per_account: usize) -> Fixture {
     let backend = ForkDb::new_offline("0x1");
+    backend.allow_missing_offline_state();
     backend.set_provenance_chain(1, Some(format!("0x{}", "42".repeat(32))), 1);
     let mut db = CacheDB::new(backend);
 

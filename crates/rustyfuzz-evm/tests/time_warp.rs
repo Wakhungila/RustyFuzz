@@ -75,6 +75,7 @@ fn timelock_code() -> Vec<u8> {
 
 fn fixture() -> (ChainState, BlockEnv) {
     let backend = ForkDb::new_offline(format!("0x{FORK_BLOCK:x}"));
+    backend.allow_missing_offline_state();
     backend.set_provenance_chain(1, Some(format!("0x{}", "42".repeat(32))), 1);
     let mut db = CacheDB::new(backend);
     db.insert_account_info(

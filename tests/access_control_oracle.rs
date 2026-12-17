@@ -71,6 +71,7 @@ fn env() -> BlockEnv {
 /// inspector produced.
 fn run_setter() -> (ChainState, Vec<Waypoint>) {
     let backend = ForkDb::new_offline(format!("0x{FORK_BLOCK:x}"));
+    backend.allow_missing_offline_state();
     backend.set_provenance_chain(1, Some(format!("0x{}", "42".repeat(32))), 1);
     let mut db = CacheDB::new(backend);
     db.insert_account_info(
@@ -160,6 +161,7 @@ fn oracle_detects_ownership_takeover_the_attacker_performed() {
     // The attacker address is the one the oracle looks for. Run the setter as the
     // attacker so the committed owner equals it.
     let backend = ForkDb::new_offline(format!("0x{FORK_BLOCK:x}"));
+    backend.allow_missing_offline_state();
     backend.set_provenance_chain(1, Some(format!("0x{}", "42".repeat(32))), 1);
     let mut db = CacheDB::new(backend);
     db.insert_account_info(

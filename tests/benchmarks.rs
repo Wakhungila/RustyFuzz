@@ -1263,7 +1263,7 @@ fn mainnet_regression_robinhood() {
 
 #[test]
 fn fork_db_offline_cache_serves_account_code_and_storage() {
-    let db = ForkDb::empty();
+    let db = ForkDb::new_offline("latest");
     let address = addr(0x99);
     let slot = U256::from(3);
     let value = U256::from(42);
@@ -1594,6 +1594,7 @@ fn replay_verifier_loads_persisted_input_and_fork_cache() {
             vec![0x60, 0x09, 0x60, 0x00, 0x55, 0x00].into(),
         )),
     );
+    fork_db.cache_storage(target, U256::ZERO, U256::ZERO);
 
     let input = EvmInput {
         txs: vec![SingletonTx {
@@ -1612,8 +1613,12 @@ fn replay_verifier_loads_persisted_input_and_fork_cache() {
         .persist_fork_cache(&metadata.id, &fork_db)
         .expect("persist fork cache");
 
+    let block_env = BlockEnv {
+        beneficiary: caller,
+        ..BlockEnv::default()
+    };
     let execution = ReplayVerifier::new(1024)
-        .verify_persisted_input(&corpus, &metadata.id, &metadata.id, &BlockEnv::default())
+        .verify_persisted_input(&corpus, &metadata.id, &metadata.id, &block_env)
         .expect("persisted replay should be deterministic");
     assert_eq!(execution.tx_results.len(), 1);
     assert!(execution.total_gas_used > 0);

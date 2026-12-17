@@ -149,7 +149,7 @@ pub(crate) fn ingest_foundry_ast(project: &ProjectModel) -> FoundryAstIngestion 
         };
         let text = String::from_utf8_lossy(bytes);
         let ast_contracts = extract_file(
-            &ast,
+            ast,
             &PathBuf::from(file),
             source,
             bytes,

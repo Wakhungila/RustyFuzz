@@ -20,6 +20,7 @@ fn run(
     basefee: u64,
 ) -> anyhow::Result<TxExecutionResult> {
     let backend = ForkDb::new_offline(format!("0x{number:x}"));
+    backend.allow_missing_offline_state();
     backend.set_provenance_chain(1, Some(format!("0x{}", "42".repeat(32))), 1);
     let mut db = CacheDB::new(backend);
     let target = Address::repeat_byte(0x22);

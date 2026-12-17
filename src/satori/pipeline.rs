@@ -41,6 +41,8 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
+type LlmAuditResponse = (String, Result<(String, bool), anyhow::Error>);
+
 pub struct PipelineArtifacts {
     pub run: SatoriRun,
     pub project: ProjectModel,
@@ -201,7 +203,7 @@ pub async fn run_model_audit(path: &Path, config: SatoriConfig) -> SatoriResult<
             Ok::<_, anyhow::Error>((index, prompt, result))
         });
     }
-    let mut responses: Vec<Option<(String, Result<(String, bool), anyhow::Error>)>> =
+    let mut responses: Vec<Option<LlmAuditResponse>> =
         (0..function_packets.len()).map(|_| None).collect();
     while let Some(joined) = tasks.join_next().await {
         let (index, prompt, result) =
