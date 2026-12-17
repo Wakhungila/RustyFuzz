@@ -366,7 +366,6 @@ impl CheckpointSession {
         let Some(options) = &config.hardened_defi.checkpoint else {
             return Ok(None);
         };
-        ensure!(config.hardened_defi.single_process, "checkpointing currently requires single_process=true; broker restart accounting is not implemented");
         ensure!(!config.promotion.enabled, "checkpointing with promotion is unsupported: promotion side effects are not transactional");
         ensure!(
             options.every_execs > 0,

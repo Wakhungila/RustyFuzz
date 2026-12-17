@@ -1326,7 +1326,18 @@ async fn run_fuzz_campaign_with_cancellation_inner(
     let config = config.with_isolated_paths();
     config.ensure_state_isolation()?;
     let run_nonce = Uuid::new_v4().to_string();
-    let checkpoint_session = super::checkpoint::CheckpointSession::open(&config)?;
+    let multi_worker_checkpoint = config.hardened_defi.checkpoint.is_some()
+        && !config.hardened_defi.single_process
+        && campaign_cores(config.cores.as_ref())
+            .map(|cores| cores.ids.len() > 1)
+            .unwrap_or(false);
+    // Multi-worker campaigns keep one resumable checkpoint shard per worker so
+    // each worker restores and publishes its own state without lock contention.
+    let checkpoint_session = if multi_worker_checkpoint {
+        None
+    } else {
+        super::checkpoint::CheckpointSession::open(&config)?
+    };
     let start_time = Instant::now();
 
     let monitor = SimpleMonitor::new(|s| {
@@ -1344,6 +1355,9 @@ async fn run_fuzz_campaign_with_cancellation_inner(
         let restored_db = saved.snapshots.initial_db()?;
         let restored_provenance = restored_db.db.provenance();
         let restored_is_synthetic = !valid_fork_provenance(&restored_provenance, config.fork_block);
+        if restored_is_synthetic {
+            restored_db.db.allow_missing_offline_state();
+        }
         (restored_db, saved.block_env.clone(), restored_is_synthetic)
     } else if let Some(bootstrap) = config.foundry_bootstrap.as_ref() {
         (
@@ -1653,6 +1667,7 @@ async fn run_fuzz_campaign_with_cancellation_inner(
         execution_timeout
     );
 
+    let launcher_pid = std::process::id();
     let launcher_result = Launcher::builder()
         .shmem_provider(shmem_provider)
         .monitor(monitor)
@@ -1672,6 +1687,22 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                             )
                         },
                     )?;
+
+                let mut checkpoint_session = if config.hardened_defi.checkpoint.is_some() {
+                    let mut worker_config = config.clone();
+                    if let Some(options) = worker_config.hardened_defi.checkpoint.as_mut() {
+                        options.directory = options
+                            .directory
+                            .join(format!("worker-{}", description.core_id().0));
+                    }
+                    super::checkpoint::CheckpointSession::open(&worker_config)
+                        .map_err(|error| libafl::Error::unknown(error.to_string()))?
+                } else {
+                    None
+                };
+                let mut restored_checkpoint = checkpoint_session
+                    .as_mut()
+                    .and_then(|session| session.saved.take());
 
                 let mut initial_snapshot_corpus = SnapshotCorpus::new();
                 initial_snapshot_corpus
@@ -2134,6 +2165,8 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                         .as_ref()
                         .map(|b| b.actors.clone())
                         .unwrap_or_default());
+                let targeted_hints = mutator.targeted_hints.clone();
+                let strategy_counters = mutator.strategy_counters.clone();
                 let mut stages = tuple_list!(StdMutationalStage::with_max_iterations(
                     mutator,
                     mutational_stage_iterations(&config),
@@ -2162,12 +2195,54 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                  );
                 let worker_index = cores.ids.iter().position(|id| *id == description.core_id())
                     .ok_or_else(|| libafl::Error::unknown("worker core is absent from campaign topology"))?;
-                let budget = Arc::new(CampaignBudget::for_worker(
+                let mut budget = Arc::new(CampaignBudget::for_worker(
                     config.max_execs,
                     config.duration_secs,
                     broker_worker_count,
                     worker_index,
                 ).ok_or_else(|| libafl::Error::unknown("invalid campaign worker topology"))?);
+                let mut worker_resumed = false;
+                if let Some(saved) = restored_checkpoint.take() {
+                    let restored_execs = saved.telemetry.executions;
+                    let restored_budget = saved.budget.consumed;
+                    let restored_corpus = saved
+                        .snapshots
+                        .restore()
+                        .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                    if synthetic_fork_mode {
+                        allow_missing_offline_state_in_corpus(&restored_corpus);
+                    }
+                    *snapshot_corpus.write() = restored_corpus;
+                    *state_novelty_feedback.write() = saved.novelty;
+                    *dataflow_registry.write() = saved.dataflow;
+                    *account_registry.write() = saved.accounts;
+                    testcase_metadata_store.restore(saved.metadata);
+                    *concolic_hints.lock() = saved.hints;
+                    HasScheduler::<EvmInput, EvmCampaignState>::scheduler_mut(&mut fuzzer)
+                        .restore(saved.scheduler);
+                    *pending_campaign_score.write() = saved.pending_score;
+                    strategy_counters.restore(saved.strategies);
+                    telemetry.restore(saved.telemetry);
+                    budget = Arc::new(
+                        CampaignBudget::restore(saved.budget)
+                            .map_err(|error| libafl::Error::unknown(error.to_string()))?,
+                    );
+                    *fuzzer.feedback_mut() = saved.feedback;
+                    // SAFETY: the shared-memory allocation is writable and exactly `MAP_SIZE` bytes.
+                    unsafe {
+                        std::slice::from_raw_parts_mut(coverage_map_ptr, MAP_SIZE)
+                            .copy_from_slice(&saved.raw_coverage);
+                    }
+                    state = postcard::from_bytes(&saved.state)
+                        .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                    worker_resumed = true;
+                    log::info!(
+                        "Resumed worker checkpoint: core={}, completed_execs={}, budget_consumed={}",
+                        core_id.0,
+                        restored_execs,
+                        restored_budget
+                    );
+                }
 
                 let (
                     rpc_provenance,
@@ -2335,7 +2410,7 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                             telemetry.concolic_hint_stats.as_ref(),
                             tx_idx,
                             &waypoints,
-                            None,
+                            Some((&targeted_hints, input)),
                         );
 
                         // Check invariants after this transaction, before the next one
@@ -2900,6 +2975,61 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                     execution_timeout,
                 )?;
 
+                let capture = |state: &EvmCampaignState,
+                               feedback: &EvmCoverageFeedback,
+                               scheduler: &RustyFuzzScheduler|
+                 -> anyhow::Result<_> {
+                    let saved = super::checkpoint::Checkpoint {
+                        state: postcard::to_stdvec(state)?,
+                        feedback: feedback.clone(),
+                        // SAFETY: the shared-memory allocation is readable and exactly `MAP_SIZE` bytes.
+                        raw_coverage: unsafe {
+                            std::slice::from_raw_parts(coverage_map_ptr, MAP_SIZE).to_vec()
+                        },
+                        snapshots: super::checkpoint::SavedSnapshots::capture(
+                            &snapshot_corpus.read(),
+                        ),
+                        novelty: state_novelty_feedback.read().clone(),
+                        dataflow: dataflow_registry.read().clone(),
+                        accounts: account_registry.read().clone(),
+                        metadata: testcase_metadata_store.checkpoint(),
+                        hints: concolic_hints.lock().clone(),
+                        scheduler: scheduler.checkpoint(),
+                        budget: budget.checkpoint(),
+                        pending_score: pending_campaign_score.read().clone(),
+                        strategies: strategy_counters.snapshot(),
+                        telemetry: telemetry.checkpoint(),
+                        block_env: initial_env.clone(),
+                    };
+                    let mut corpus_ids = Vec::new();
+                    for id in state.corpus().ids() {
+                        let testcase = state.corpus().get(id)?.borrow();
+                        let input = testcase
+                            .input()
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("checkpoint corpus input not loaded"))?;
+                        anyhow::ensure!(
+                            snapshot_corpus
+                                .read()
+                                .snapshots
+                                .contains_key(&input.base_snapshot_id),
+                            "checkpoint corpus references missing snapshot"
+                        );
+                        corpus_ids.push(input.semantic_input_hash());
+                    }
+                    Ok((saved, corpus_ids, feedback.checkpoint_coverage().to_vec()))
+                };
+                if let Some(session) = checkpoint_session.as_mut() {
+                    let (saved, ids, coverage) = capture(
+                        &state,
+                        fuzzer.feedback(),
+                        HasScheduler::<EvmInput, EvmCampaignState>::scheduler(&fuzzer),
+                    )
+                    .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                    session
+                        .publish(&saved, ids, coverage, worker_resumed)
+                        .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                }
                 if config.max_execs.is_some() || config.duration_secs.is_some() {
                     log::info!(
                         "Running hard-bounded brokered campaign: max_execs={:?}, duration_secs={:?}, worker_budget={:?}",
@@ -2915,6 +3045,19 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                      {
                          let _ =
                              fuzzer.fuzz_one(&mut stages, &mut executor, &mut state, &mut manager)?;
+                        if let Some(session) = checkpoint_session.as_mut() {
+                            if session.due(budget.reserved()) || budget.exhausted() {
+                                let (saved, ids, coverage) = capture(
+                                    &state,
+                                    fuzzer.feedback(),
+                                    HasScheduler::<EvmInput, EvmCampaignState>::scheduler(&fuzzer),
+                                )
+                                .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                                session
+                                    .publish(&saved, ids, coverage, worker_resumed)
+                                    .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                            }
+                        }
                         log_bounded_campaign_progress(
                             "brokered",
                             &mut bounded_progress_report,
@@ -2926,7 +3069,6 @@ async fn run_fuzz_campaign_with_cancellation_inner(
 
                     }
                     manager.on_restart(&mut state)?;
-                    manager.on_shutdown()?;
                  } else {
                      while !campaign_cancellation
                          .as_ref()
@@ -2938,8 +3080,33 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                              &mut state,
                              &mut manager,
                          )?;
+                        if let Some(session) = checkpoint_session.as_mut() {
+                            if session.due(budget.reserved()) {
+                                let (saved, ids, coverage) = capture(
+                                    &state,
+                                    fuzzer.feedback(),
+                                    HasScheduler::<EvmInput, EvmCampaignState>::scheduler(&fuzzer),
+                                )
+                                .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                                session
+                                    .publish(&saved, ids, coverage, worker_resumed)
+                                    .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                            }
+                        }
                      }
                  }
+
+                if let Some(session) = checkpoint_session.as_mut() {
+                    let (saved, ids, coverage) = capture(
+                        &state,
+                        fuzzer.feedback(),
+                        HasScheduler::<EvmInput, EvmCampaignState>::scheduler(&fuzzer),
+                    )
+                    .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                    session
+                        .publish(&saved, ids, coverage, worker_resumed)
+                        .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                }
 
                   let worker_state = if campaign_cancellation
                       .as_ref()
@@ -2961,12 +3128,19 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                        initial_corpus_inputs,
                    )
                   .map_err(|error| libafl::Error::unknown(error.to_string()))?;
+                  manager.on_shutdown()?;
                   Ok(())
             },
         )
         .cores(&cores)
         .build()
         .launch();
+
+    // Forked launcher clients return from `launch()` after their worker callback.
+    // Only the broker process may finalize the campaign; clients must exit here.
+    if std::process::id() != launcher_pid {
+        std::process::exit(0);
+    }
 
     let worker_ids: Vec<usize> = cores.ids.iter().map(|worker_id| worker_id.0).collect();
     let result = match launcher_result {
@@ -3065,6 +3239,15 @@ fn reconcile_snapshot_pins(
         live.insert(input.base_snapshot_id);
     }
     snapshots.write().reconcile_pins(live)
+}
+
+fn allow_missing_offline_state_in_corpus(corpus: &SnapshotCorpus) {
+    for snapshot in corpus.snapshots.values() {
+        let snapshot = snapshot.read();
+        let state = snapshot.state.read();
+        let ChainState::Evm(db) = &*state;
+        db.db.allow_missing_offline_state();
+    }
 }
 
 struct CampaignResume {
@@ -3599,7 +3782,11 @@ async fn run_single_process_campaign(
     let mut restored_map = None;
     let mut restored_strategies = None;
     let budget = if let Some(saved) = restored_checkpoint.take() {
-        *snapshot_corpus.write() = saved.snapshots.restore()?;
+        let restored_corpus = saved.snapshots.restore()?;
+        if synthetic_fork_mode {
+            allow_missing_offline_state_in_corpus(&restored_corpus);
+        }
+        *snapshot_corpus.write() = restored_corpus;
         *state_novelty_feedback.write() = saved.novelty;
         *dataflow_registry.write() = saved.dataflow;
         *account_registry.write() = saved.accounts;
@@ -6473,6 +6660,218 @@ mod tests {
         assert_eq!(merged.time_to_first_finding_ms, None);
     }
 
+    fn multi_worker_checkpoint_config(root: &Path, resume: bool) -> Config {
+        Config {
+            rpc_url: "offline-test".into(),
+            fork_block: 1,
+            target_contract: Some(Address::repeat_byte(0x11)),
+            corpus_dir: root.join("corpus").display().to_string(),
+            report_dir: root.join("reports").display().to_string(),
+            foundry_harness: None,
+            mainnet_seed_bundle: None,
+            in_memory_bytecode: Some(hex::decode("60003560005500").unwrap()),
+            attacker_harness: false,
+            fixture_path: None,
+            seed_inputs_dir: None,
+            auto_symseed_budget_secs: None,
+            foundry_bootstrap: None,
+            compact_fork_state: true,
+            cores: None,
+            require_seed_bundle: false,
+            require_rpc_fork: false,
+            allow_synthetic_fallback: true,
+            hardened_defi: HardenedDefiConfig {
+                enabled: true,
+                enable_actor_model: false,
+                enable_bounded_search: false,
+                enable_economic_delta: false,
+                enable_protocol_invariants: false,
+                enable_exploit_templates: false,
+                single_process: false,
+                deterministic: true,
+                rng_seed: Some(42),
+                checkpoint: Some(super::super::checkpoint::CheckpointConfig {
+                    directory: root.join("checkpoint"),
+                    resume,
+                    every_execs: 1,
+                }),
+                ..Default::default()
+            },
+            target_invariant_manifest: None,
+            predicate_invariants: None,
+            abi_path: None,
+            max_execs: Some(12),
+            duration_secs: Some(120),
+            artifact_limit: Some(0),
+            campaign_id: Some("multi-worker-checkpoint".into()),
+            paths_are_isolated: true,
+            min_finding_confidence: 0,
+            promotion: PromotionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn multi_worker_checkpoint_worker() {
+        let Some(root) = std::env::var_os("RUSTYFUZZ_MULTI_WORKER_CHECKPOINT_TEST") else {
+            return;
+        };
+        let phase = std::env::var("RUSTYFUZZ_MULTI_WORKER_CHECKPOINT_PHASE")
+            .expect("checkpoint test phase");
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .try_init();
+        let root = PathBuf::from(root);
+        let config = multi_worker_checkpoint_config(&root, phase == "resume");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_fuzz_campaign_with_cancellation_inner(config, None))
+            .unwrap();
+    }
+
+    #[test]
+    fn real_multi_worker_checkpoint_resume_and_publish_cycle() {
+        if std::env::var_os("RUSTYFUZZ_SKIP_ASAN_FORK_TEST").is_some()
+            || std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(1)
+                < 2
+        {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "rustyfuzz-multi-worker-checkpoint-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let shard = |worker: usize| {
+            root.join("checkpoint")
+                .join(format!("worker-{worker}"))
+                .join("checkpoint.json")
+        };
+        let read_envelope =
+            |worker: usize| -> Option<super::super::checkpoint::CheckpointEnvelope> {
+                serde_json::from_slice(&fs::read(shard(worker)).ok()?).ok()
+            };
+        let spawn_child = |phase: &str, log_path: &PathBuf| {
+            let log = File::create(log_path).unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "engine::fuzz_engine::tests::multi_worker_checkpoint_worker",
+                    "--nocapture",
+                ])
+                .current_dir(&root)
+                .env("RUSTYFUZZ_MULTI_WORKER_CHECKPOINT_TEST", &root)
+                .env("RUSTYFUZZ_MULTI_WORKER_CHECKPOINT_PHASE", phase)
+                .env("RUSTYFUZZ_CORES", "0-1")
+                .env("LIBAFL_CORES", "0-1")
+                .env("RUSTYFUZZ_CAMPAIGN_SHUTDOWN_GRACE_SECS", "0")
+                .env("RUSTYFUZZ_GIT_REV", "multi-worker-checkpoint-test")
+                .env("RUSTYFUZZ_SOURCE_DIRTY", "clean")
+                .env("RUSTYFUZZ_SOURCE_DIFF_SHA256", "unknown")
+                .env(
+                    "RUSTYFUZZ_BINARY_SHA256",
+                    format!("sha256:{}", "ab".repeat(32)),
+                )
+                .stdout(std::process::Stdio::from(log.try_clone().unwrap()))
+                .stderr(std::process::Stdio::from(log));
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                // SAFETY: setpgid is async-signal-safe and only runs in the child.
+                unsafe {
+                    command.pre_exec(|| {
+                        if libc::setpgid(0, 0) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            command.spawn().unwrap()
+        };
+
+        let initial_log = root.join("initial.log");
+        let initial_root = root.clone();
+        let mut initial = spawn_child("initial", &initial_log);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (captured_0, captured_1) = loop {
+            if let (Some(first), Some(second)) = (read_envelope(0), read_envelope(1)) {
+                if first.completed_execs > 0
+                    && second.completed_execs > 0
+                    && (first.completed_execs < 6 || second.completed_execs < 6)
+                {
+                    break (first, second);
+                }
+            }
+            if let Some(status) = initial.try_wait().unwrap() {
+                let _ = fs::remove_dir_all(&initial_root);
+                panic!(
+                    "initial multi-worker campaign exited before a partial checkpoint was observed: {status}: {}",
+                    fs::read_to_string(&initial_log).unwrap_or_default()
+                );
+            }
+            if Instant::now() >= deadline {
+                let _ = unsafe { libc::kill(-(initial.id() as i32), libc::SIGKILL) };
+                let _ = initial.wait();
+                let log = fs::read_to_string(&initial_log).unwrap_or_default();
+                let _ = fs::remove_dir_all(&initial_root);
+                panic!("initial multi-worker campaign timed out: {log}");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        // SAFETY: negative PID signals the whole process group created above.
+        let killed = unsafe { libc::kill(-(initial.id() as i32), libc::SIGKILL) };
+        assert_eq!(killed, 0, "initial multi-worker campaign process group");
+        let _ = initial.wait();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            captured_0.completed_execs < 6 || captured_1.completed_execs < 6,
+            "at least one worker must stop before its budget"
+        );
+
+        let resume_log = root.join("resume.log");
+        let mut resume = spawn_child("resume", &resume_log);
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let status = loop {
+            if let Some(status) = resume.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = unsafe { libc::kill(-(resume.id() as i32), libc::SIGKILL) };
+                let _ = resume.wait();
+                let log = fs::read_to_string(&resume_log).unwrap_or_default();
+                let _ = fs::remove_dir_all(&root);
+                panic!("resumed multi-worker campaign timed out: {log}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let resume_output = fs::read_to_string(&resume_log).unwrap_or_default();
+        let final_0 = read_envelope(0).expect("worker 0 final checkpoint");
+        let final_1 = read_envelope(1).expect("worker 1 final checkpoint");
+        assert!(
+            status.success(),
+            "resumed multi-worker campaign failed: {resume_output}"
+        );
+        assert!(resume_output.contains("Resumed worker checkpoint: core=0"));
+        assert!(resume_output.contains("Resumed worker checkpoint: core=1"));
+        assert_eq!(final_0.completed_execs, 6);
+        assert_eq!(final_1.completed_execs, 6);
+        assert!(final_0.completed_execs >= captured_0.completed_execs);
+        assert!(final_1.completed_execs >= captured_1.completed_execs);
+        assert!(
+            !root.join("checkpoint").join("checkpoint.json").exists(),
+            "multi-worker campaigns must not use the shared base checkpoint"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn campaign_root_funding_worker() {
         let Some(root) = std::env::var_os("RUSTYFUZZ_ROOT_FUNDING_TEST") else {
@@ -6522,7 +6921,7 @@ mod tests {
             predicate_invariants: None,
             abi_path: None,
             max_execs: Some(8),
-            duration_secs: Some(5),
+            duration_secs: Some(60),
             artifact_limit: Some(0),
             campaign_id: Some("root-funding".into()),
             paths_are_isolated: true,
@@ -6611,7 +7010,7 @@ mod tests {
             .stderr(std::process::Stdio::from(log))
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;

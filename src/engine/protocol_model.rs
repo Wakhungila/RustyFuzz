@@ -29,6 +29,15 @@ pub struct BehaviorInvariantHypothesis {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProtocolContractParticipant {
+    pub address: Address,
+    /// `target`, `token`, `oracle`, or `counterparty`.
+    pub role: String,
+    pub selectors: Vec<[u8; 4]>,
+    pub call_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FormalProtocolModel {
     pub target_profile: TargetProfile,
     pub inferred_protocol_types: Vec<ProtocolType>,
@@ -36,6 +45,11 @@ pub struct FormalProtocolModel {
     pub economic_delta: EconomicDeltaReport,
     pub invariant_hypotheses: Vec<BehaviorInvariantHypothesis>,
     pub concolic_hints: Vec<ConcolicHint>,
+    /// Every contract observed in the execution call trace, not just the primary
+    /// target. Multi-contract protocols (vault + token + oracle) need all of them
+    /// to name affected contracts and build cross-contract hypotheses.
+    #[serde(default)]
+    pub contract_participants: Vec<ProtocolContractParticipant>,
     pub confidence: u64,
     pub explanation: Vec<String>,
 }
@@ -184,12 +198,23 @@ impl FormalProtocolModel {
             )
         }));
 
+        let contract_participants = protocol_participants(execution);
+        explanation.extend(contract_participants.iter().map(|participant| {
+            format!(
+                "participant {} role={} calls={} selectors={}",
+                participant.address,
+                participant.role,
+                participant.call_count,
+                participant.selectors.len()
+            )
+        }));
         let invariant_hypotheses = synthesize_invariants(
             &synthesized_profile,
             &dependency_graph,
             &economic_delta,
             execution,
             findings,
+            &contract_participants,
         );
         let concolic_hints = concolic_hints_from_execution(execution);
         let confidence = model_confidence(
@@ -206,6 +231,7 @@ impl FormalProtocolModel {
             economic_delta,
             invariant_hypotheses,
             concolic_hints,
+            contract_participants,
             confidence,
             explanation,
         }
@@ -343,12 +369,76 @@ fn inferred_protocol_types(
     }
 }
 
+fn protocol_participants(execution: &SequenceExecutionResult) -> Vec<ProtocolContractParticipant> {
+    const ORACLE_SELECTORS: [&str; 4] = [
+        "latestAnswer()",
+        "latestRoundData()",
+        "price()",
+        "getPrice()",
+    ];
+    const TOKEN_SELECTORS: [&str; 5] = [
+        "transfer(address,uint256)",
+        "transferFrom(address,address,uint256)",
+        "approve(address,uint256)",
+        "balanceOf(address)",
+        "totalSupply()",
+    ];
+    let oracle: Vec<[u8; 4]> = ORACLE_SELECTORS
+        .iter()
+        .map(|signature| selector_from_sig(signature))
+        .collect();
+    let token: Vec<[u8; 4]> = TOKEN_SELECTORS
+        .iter()
+        .map(|signature| selector_from_sig(signature))
+        .collect();
+    let mut map: BTreeMap<Address, (String, BTreeSet<[u8; 4]>, usize)> = BTreeMap::new();
+    for call in execution.call_trace.iter().filter(|call| {
+        call.phase == CallPhase::End
+            && matches!(
+                call.kind,
+                CallKind::Transaction | CallKind::Call | CallKind::StaticCall
+            )
+            && call.target != Address::ZERO
+    }) {
+        let entry = map
+            .entry(call.target)
+            .or_insert_with(|| (String::new(), BTreeSet::new(), 0));
+        if call.kind == CallKind::Transaction && entry.0.is_empty() {
+            entry.0 = "target".to_string();
+        }
+        if let Some(selector) = selector(call) {
+            entry.1.insert(selector);
+        }
+        entry.2 += 1;
+    }
+    map.into_iter()
+        .map(|(address, (mut role, selectors, call_count))| {
+            if role.is_empty() {
+                role = if selectors.iter().any(|selector| oracle.contains(selector)) {
+                    "oracle".to_string()
+                } else if selectors.iter().any(|selector| token.contains(selector)) {
+                    "token".to_string()
+                } else {
+                    "counterparty".to_string()
+                };
+            }
+            ProtocolContractParticipant {
+                address,
+                role,
+                selectors: selectors.into_iter().collect(),
+                call_count,
+            }
+        })
+        .collect()
+}
+
 fn synthesize_invariants(
     profile: &TargetProfile,
     graph: &TransactionDependencyGraph,
     economic_delta: &EconomicDeltaReport,
     execution: &SequenceExecutionResult,
     findings: &[ProtocolFinding],
+    participants: &[ProtocolContractParticipant],
 ) -> Vec<BehaviorInvariantHypothesis> {
     let mut hypotheses = Vec::new();
 
@@ -357,6 +447,14 @@ fn synthesize_invariants(
         .iter()
         .find(|call| call.phase == CallPhase::End)
         .map(|call| call.target);
+    let affected_contracts: Vec<Address> = if participants.is_empty() {
+        base_target.into_iter().collect()
+    } else {
+        participants
+            .iter()
+            .map(|participant| participant.address)
+            .collect()
+    };
 
     if graph.edges.iter().any(|edge| {
         matches!(
@@ -368,7 +466,7 @@ fn synthesize_invariants(
             family: "erc20-accounting".to_string(),
             severity_hint: ProtocolSeverity::Medium,
             confidence: 80,
-            affected_contracts: base_target.into_iter().collect(),
+            affected_contracts: affected_contracts.clone(),
             evidence: "behavioral approve -> transferFrom dependency exposed an allowance path"
                 .to_string(),
             recommended_reproduction_sequence: vec![
@@ -393,7 +491,7 @@ fn synthesize_invariants(
             family: "erc4626-accounting".to_string(),
             severity_hint: ProtocolSeverity::High,
             confidence: 86,
-            affected_contracts: base_target.into_iter().collect(),
+            affected_contracts: affected_contracts.clone(),
             evidence: "behavioral deposit/mint -> withdraw/redeem dependency indicates share-supply accounting".to_string(),
             recommended_reproduction_sequence: vec![
                 "deposit(uint256,address)".to_string(),
@@ -419,7 +517,7 @@ fn synthesize_invariants(
             family: "oracle-freshness".to_string(),
             severity_hint: ProtocolSeverity::High,
             confidence: 83,
-            affected_contracts: base_target.into_iter().collect(),
+            affected_contracts: affected_contracts.clone(),
             evidence: "behavioral oracle reads changed across repeated calls or price-state dependency observed".to_string(),
             recommended_reproduction_sequence: vec![
                 "latestAnswer()".to_string(),
@@ -446,7 +544,7 @@ fn synthesize_invariants(
             family: "access-control".to_string(),
             severity_hint: ProtocolSeverity::High,
             confidence: 82,
-            affected_contracts: base_target.into_iter().collect(),
+            affected_contracts: affected_contracts.clone(),
             evidence: "privileged selector or caller-role dependency observed in behavior"
                 .to_string(),
             recommended_reproduction_sequence: vec![
@@ -487,7 +585,7 @@ fn synthesize_invariants(
             family: "generic-accounting".to_string(),
             severity_hint: ProtocolSeverity::Low,
             confidence: 40,
-            affected_contracts: base_target.into_iter().collect(),
+            affected_contracts: affected_contracts.clone(),
             evidence: "no strong behavior-specific hypothesis; fallback generic accounting model"
                 .to_string(),
             recommended_reproduction_sequence: vec!["multi-tx stateful replay".to_string()],
@@ -1031,6 +1129,66 @@ mod tests {
             .contains(&ProtocolType::Erc20Token));
         assert!(!model.invariant_hypotheses.is_empty());
         assert!(model.counterexample_pressure() > 0);
+    }
+
+    #[test]
+    fn model_records_multiple_contracts_and_assigns_roles() {
+        let token = Address::repeat_byte(0xcc);
+        let oracle = Address::repeat_byte(0xdd);
+        let input = EvmInput {
+            txs: vec![SingletonTx {
+                input: function_selector("deposit(uint256,address)").to_vec(),
+                caller: Address::repeat_byte(0xaa),
+                to: target(),
+                value: U256::ZERO,
+                is_victim: false,
+            }],
+            base_snapshot_id: 0,
+        };
+        let mut execution = execution_with_selectors(&["deposit(uint256,address)"]);
+        let base_call = CallObservation {
+            tx_index: 0,
+            depth: 1,
+            caller: target(),
+            target: token,
+            value: U256::ZERO,
+            input: function_selector("transfer(address,uint256)").to_vec(),
+            output: Vec::new(),
+            gas_limit: 0,
+            gas_used: 0,
+            success: true,
+            kind: CallKind::Call,
+            phase: CallPhase::End,
+            created_address: None,
+            result: Some("Success".to_string()),
+        };
+        let oracle_call = CallObservation {
+            target: oracle,
+            input: function_selector("latestAnswer()").to_vec(),
+            ..base_call.clone()
+        };
+        execution.call_trace = vec![base_call, oracle_call];
+        let model = FormalProtocolModel::synthesize(&input, &execution, &[], None);
+        assert_eq!(model.contract_participants.len(), 2);
+        let token_participant = model
+            .contract_participants
+            .iter()
+            .find(|participant| participant.address == token)
+            .expect("token participant");
+        assert_eq!(token_participant.role, "token");
+        let oracle_participant = model
+            .contract_participants
+            .iter()
+            .find(|participant| participant.address == oracle)
+            .expect("oracle participant");
+        assert_eq!(oracle_participant.role, "oracle");
+        let affected: BTreeSet<Address> = model
+            .invariant_hypotheses
+            .iter()
+            .flat_map(|hypothesis| hypothesis.affected_contracts.iter().copied())
+            .collect();
+        assert!(affected.contains(&token));
+        assert!(affected.contains(&oracle));
     }
 
     #[test]

@@ -25,14 +25,9 @@ fn env_opt_in(name: &str) -> bool {
 mod tests {
     use super::*;
 
-    static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-
     #[test]
     fn external_analyzers_are_off_by_default() {
-        let _lock = ENV_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .expect("environment lock");
+        let _lock = crate::test_support::env_lock();
         let foundry = std::env::var_os("RUSTYFUZZ_RUN_FORGE_TESTS");
         let analyzers = std::env::var_os("RUSTYFUZZ_ALLOW_EXTERNAL_ANALYZERS");
         let slither = std::env::var_os("RUSTYFUZZ_RUN_SLITHER");
@@ -66,10 +61,7 @@ mod tests {
 
     #[test]
     fn external_analyzer_environment_opt_in_is_explicit() {
-        let _lock = ENV_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .expect("environment lock");
+        let _lock = crate::test_support::env_lock();
         let foundry_env = "RUSTYFUZZ_RUN_FORGE_TESTS";
         let slither_env = "RUSTYFUZZ_RUN_SLITHER";
         std::env::set_var(foundry_env, "1");

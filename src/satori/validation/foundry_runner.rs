@@ -202,6 +202,18 @@ pub fn foundry_assertion_failure(tool_run: &ToolRun) -> bool {
             && !normalized.contains("typeerror"))
 }
 
+/// True only for the generated tool's explicit exploit assertion marker.
+///
+/// A compile error, a fork setup error, or a failed attack-step `require` must
+/// never be mistaken for exploit proof.
+pub fn foundry_exploit_assertion_failure(tool_run: &ToolRun) -> bool {
+    let output = format!("{}\n{}", tool_run.stdout_snippet, tool_run.stderr_snippet);
+    output.contains(crate::satori::jobs::foundry_poc::EXPLOIT_ASSERTION_MARKER)
+        && !output.to_ascii_lowercase().contains("compiler run failed")
+        && !output.to_ascii_lowercase().contains("parsererror")
+        && !output.to_ascii_lowercase().contains("typeerror")
+}
+
 fn forge_version_is_unavailable(version: &std::io::Result<BoundedCommandOutput>) -> bool {
     match version {
         Ok(output) => output.timed_out,
@@ -293,8 +305,13 @@ pub fn maybe_run_forge_test(
         });
     }
 
-    let stage_dir = project_root.join(format!(".rustyfuzz-satori-{}", Uuid::new_v4().simple()));
-    fs::create_dir(&stage_dir)?;
+    // Foundry only discovers tests under the configured test directory/roots.
+    // A hidden staging directory outside `test/` compiles the PoC but runs zero
+    // tests and exits 0, which would look like success without executing anything.
+    let stage_dir = project_root
+        .join("test")
+        .join(format!("rustyfuzz-satori-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&stage_dir)?;
     let tool_run = (|| -> SatoriResult<ToolRun> {
         crate::satori::fsutil::reject_symlink_components(&stage_dir)?;
         let staged_path = stage_dir.join(
@@ -330,7 +347,9 @@ pub fn maybe_run_forge_test(
                         tool: "forge".to_string(),
                         command,
                         available: true,
-                        success: output.status.success() && !output.timed_out,
+                        success: output.status.success()
+                            && !output.timed_out
+                            && !forge_found_no_tests(&output),
                         exit_code: output.status.code(),
                         stdout_snippet: redact_external_output(
                             &output.stdout,
@@ -430,6 +449,11 @@ fn resolve_test_path(
     anyhow::bail!("Foundry test path does not exist in the run or project layout")
 }
 
+fn forge_found_no_tests(output: &BoundedCommandOutput) -> bool {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.contains("No tests found in project") || stdout.contains("No tests match")
+}
+
 fn timeout_snippet(output: BoundedCommandOutput) -> String {
     let mut snippet = redact_external_output(&output.stderr, MAX_EXTERNAL_OUTPUT_BYTES);
     if output.timed_out {
@@ -456,9 +480,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     #[cfg(unix)]
-    use std::sync::{Mutex, MutexGuard, OnceLock};
-    #[cfg(unix)]
-    static FAKE_FORGE_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    use std::sync::MutexGuard;
 
     #[cfg(unix)]
     struct TestWorkspace {
@@ -512,10 +534,7 @@ mod tests {
     #[cfg(unix)]
     impl FakeForge {
         fn install() -> SatoriResult<Self> {
-            let lock = FAKE_FORGE_ENV_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .map_err(|_| anyhow::anyhow!("fake forge environment lock poisoned"))?;
+            let lock = crate::test_support::env_lock();
             let bin_dir = std::env::temp_dir().join(format!(
                 "rustyfuzz-satori-fake-forge-{}",
                 Uuid::new_v4().simple()
@@ -848,7 +867,7 @@ esac
         assert!(args.contains("--version"));
         assert!(args.contains("test\n"));
         assert!(args.contains("--match-path\n"));
-        assert!(args.contains(".rustyfuzz-satori-"));
+        assert!(args.contains("rustyfuzz-satori-"));
         assert!(args.contains("staged-match-path:"));
         assert!(args.contains("staged-file:present"));
         assert!(args.contains("eth-rpc-configured"));
@@ -943,6 +962,20 @@ esac
     }
 
     #[test]
+    fn forge_zero_tests_is_not_success() {
+        let status = Command::new("sh").args(["-c", "exit 0"]).status().unwrap();
+        let output = BoundedCommandOutput {
+            status,
+            timed_out: false,
+            stdout: b"Warning: No tests found in project! Forge looks for functions that start with `test`\n".to_vec(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert!(forge_found_no_tests(&output));
+    }
+
+    #[test]
     fn forge_version_timeout_is_unavailable() -> SatoriResult<()> {
         let status = Command::new("sh").args(["-c", "exit 0"]).status()?;
         let timed_out = BoundedCommandOutput {
@@ -1006,6 +1039,188 @@ esac
         std::fs::remove_dir(&path).unwrap();
 
         cleanup_stage_dir(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    struct RealForge {
+        _lock: MutexGuard<'static, ()>,
+        old_path: Option<OsString>,
+        old_launcher: Option<OsString>,
+        launcher: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl RealForge {
+        fn install() -> SatoriResult<Option<Self>> {
+            let lock = crate::test_support::env_lock();
+            let explicit = std::env::var_os("RUSTYFUZZ_REAL_FORGE")
+                .map(PathBuf::from)
+                .filter(|path| path.is_file());
+            let forge = explicit.or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|home| home.join(".foundry/bin/forge"))
+                    .filter(|path| path.is_file())
+            });
+            let Some(forge) = forge else {
+                eprintln!("skipping real forge test: forge binary not found");
+                return Ok(None);
+            };
+            let forged_dir = forge
+                .parent()
+                .expect("forge path has a parent")
+                .to_path_buf();
+            let launcher = std::env::temp_dir().join(format!(
+                "rustyfuzz-real-forge-launcher-{}",
+                Uuid::new_v4().simple()
+            ));
+            fs::write(
+                &launcher,
+                "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"--\" ]; then shift; fi\nexec \"$@\"\n",
+            )?;
+            let mut permissions = fs::metadata(&launcher)?.permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&launcher, permissions)?;
+            let old_path = std::env::var_os("PATH");
+            let old_launcher = std::env::var_os("RUSTYFUZZ_SATORI_SANDBOX_LAUNCHER");
+            let mut path_entries = vec![forged_dir];
+            if let Some(old_path) = old_path.as_ref() {
+                path_entries.extend(std::env::split_paths(old_path));
+            }
+            std::env::set_var("PATH", std::env::join_paths(path_entries)?);
+            std::env::set_var("RUSTYFUZZ_SATORI_SANDBOX_LAUNCHER", &launcher);
+            Ok(Some(Self {
+                _lock: lock,
+                old_path,
+                old_launcher,
+                launcher,
+            }))
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for RealForge {
+        fn drop(&mut self) {
+            match &self.old_path {
+                Some(value) => std::env::set_var("PATH", value),
+                None => std::env::remove_var("PATH"),
+            }
+            match &self.old_launcher {
+                Some(value) => std::env::set_var("RUSTYFUZZ_SATORI_SANDBOX_LAUNCHER", value),
+                None => std::env::remove_var("RUSTYFUZZ_SATORI_SANDBOX_LAUNCHER"),
+            }
+            let _ = fs::remove_file(&self.launcher);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_forge_end_to_end_validates_generated_poc_assertion() -> SatoriResult<()> {
+        let Some(_forge) = RealForge::install()? else {
+            return Ok(());
+        };
+        let workspace = TestWorkspace::new()?;
+        fs::create_dir_all(workspace.project_root.join("lib/forge-std/src"))?;
+        fs::create_dir_all(workspace.project_root.join("src"))?;
+        fs::write(
+            workspace.project_root.join("foundry.toml"),
+            "[profile.default]\nsrc = \"src\"\ntest = \"test\"\nout = \"out\"\nlibs = [\"lib\"]\nremappings = [\"forge-std/=lib/forge-std/src/\"]\n",
+        )?;
+        fs::write(
+            workspace.project_root.join("lib/forge-std/src/Test.sol"),
+            r#"// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0;
+interface Vm {
+    function prank(address) external;
+    function deal(address,uint256) external;
+    function etch(address,bytes calldata) external;
+    function createSelectFork(string calldata) external returns (uint256);
+    function createSelectFork(string calldata,uint256) external returns (uint256);
+    function envString(string calldata) external view returns (string memory);
+}
+abstract contract Test {
+    Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    constructor() {
+        vm.etch(address(0x00000000000000000000000000000000000000AA), hex"33ff");
+        vm.deal(address(0x00000000000000000000000000000000000000AA), 1 ether);
+    }
+    function assertLe(uint256 a, uint256 b, string memory err) internal pure {
+        require(a <= b, err);
+    }
+}
+"#,
+        )?;
+        let hypothesis = crate::satori::types::VulnerabilityHypothesis {
+            id: "real-forge".to_string(),
+            title: "real forge assertion".to_string(),
+            bug_class: "access_control".to_string(),
+            root_cause: "unprotected withdrawal".to_string(),
+            affected_contracts: vec!["0x00000000000000000000000000000000000000aa".to_string()],
+            affected_functions: vec!["payout()".to_string()],
+            evidence_from_context: Vec::new(),
+            required_conditions: Vec::new(),
+            attack_sequence: Vec::new(),
+            false_positive_checks: Vec::new(),
+            validation_plan: Vec::new(),
+            suggested_invariants: Vec::new(),
+            rustyfuzz_objective: "steal ETH".to_string(),
+            confidence_before_validation: 0.5,
+        };
+        let job = crate::satori::types::RustyFuzzJobSpec {
+            job_id: "job-real-forge".to_string(),
+            hypothesis_id: "real-forge".to_string(),
+            job_type: "sequence_fuzz".to_string(),
+            target_contract: Some("0x00000000000000000000000000000000000000aa".to_string()),
+            bug_class: "access_control".to_string(),
+            actors: vec!["0x00000000000000000000000000000000000000bb".to_string()],
+            preconditions: Vec::new(),
+            sequence_template: vec![crate::satori::types::AttackStep {
+                actor: "0x00000000000000000000000000000000000000bb".to_string(),
+                action: "payout".to_string(),
+                target: Some("0x00000000000000000000000000000000000000aa".to_string()),
+                calldata_hint: Some("0x00000000".to_string()),
+                value_hint: Some("0".to_string()),
+            }],
+            mutation_focus: Vec::new(),
+            invariants: Vec::new(),
+            objective: "steal ETH".to_string(),
+            success_condition: "attacker balance increases".to_string(),
+            max_depth: 1,
+            max_execs: 1,
+            duration_secs: 1,
+            fork_rpc_url: None,
+            fork_block: None,
+            abi_hints: Vec::new(),
+        };
+        let spec = crate::satori::jobs::foundry_poc::generate_foundry_poc(
+            &workspace.project_root,
+            &workspace.run_dir,
+            &hypothesis,
+            Some(&job),
+        )?;
+        assert!(spec.executable_assertion);
+        let result = maybe_run_forge_test(
+            &workspace.project_root,
+            &workspace.run_dir,
+            &spec.path,
+            None,
+        )?;
+        assert!(result.available, "forge should be available: {result:?}");
+        assert!(!result.success);
+        assert_eq!(result.exit_code, Some(1));
+        assert!(
+            result
+                .stdout_snippet
+                .contains(crate::satori::jobs::foundry_poc::EXPLOIT_ASSERTION_MARKER)
+                || result
+                    .stderr_snippet
+                    .contains(crate::satori::jobs::foundry_poc::EXPLOIT_ASSERTION_MARKER),
+            "forge output must contain the exploit marker: stdout={} stderr={}",
+            result.stdout_snippet,
+            result.stderr_snippet
+        );
+        assert!(foundry_exploit_assertion_failure(&result));
+        Ok(())
     }
 
     #[test]

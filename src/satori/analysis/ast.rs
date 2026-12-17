@@ -5,7 +5,6 @@ use crate::satori::types::{
     ContractSummary, ExternalCallSummary, FunctionSummary, ProjectModel, ProtocolType, SourceFile,
     StateAccess,
 };
-use std::path::PathBuf;
 
 pub fn extract_contracts_and_functions(
     project: &ProjectModel,
@@ -29,6 +28,8 @@ pub fn extract_contracts_and_functions(
                 file: file.relative_path.clone(),
                 protocol_hints: protocol_hints(text),
                 functions: Vec::new(),
+                inheritance: Vec::new(),
+                storage_layout: Vec::new(),
             });
         } else {
             for span in &spans {
@@ -38,6 +39,8 @@ pub fn extract_contracts_and_functions(
                     file: file.relative_path.clone(),
                     protocol_hints: protocol_hints(&body),
                     functions: Vec::new(),
+                    inheritance: Vec::new(),
+                    storage_layout: Vec::new(),
                 });
             }
         }
@@ -590,7 +593,7 @@ fn external_calls(snippet: &str) -> Vec<ExternalCallSummary> {
     .collect()
 }
 
-fn protocol_hints(text: &str) -> Vec<ProtocolType> {
+pub(crate) fn protocol_hints(text: &str) -> Vec<ProtocolType> {
     let lower = text.to_ascii_lowercase();
     let mut hints = Vec::new();
     if lower.contains("totalassets") || lower.contains("converttoassets") {
@@ -693,10 +696,6 @@ pub fn aggregate_protocol_hints(contracts: &[ContractSummary]) -> Vec<ProtocolTy
     found
 }
 
-#[allow(dead_code)]
-fn _path(path: PathBuf) -> PathBuf {
-    path
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,18 +883,24 @@ mod tests {
             file: PathBuf::from("A.sol"),
             protocol_hints: vec![ProtocolType::ERC20],
             functions: Vec::new(),
+            inheritance: Vec::new(),
+            storage_layout: Vec::new(),
         };
         let token_again = ContractSummary {
             name: "B".to_string(),
             file: PathBuf::from("B.sol"),
             protocol_hints: vec![ProtocolType::ERC20],
             functions: Vec::new(),
+            inheritance: Vec::new(),
+            storage_layout: Vec::new(),
         };
         let bridge = ContractSummary {
             name: "C".to_string(),
             file: PathBuf::from("C.sol"),
             protocol_hints: vec![ProtocolType::Bridge],
             functions: Vec::new(),
+            inheritance: Vec::new(),
+            storage_layout: Vec::new(),
         };
         let mut hints = aggregate_protocol_hints(&[token, token_again, bridge]);
         hints.sort();
@@ -908,6 +913,8 @@ mod tests {
             file: PathBuf::from("D.sol"),
             protocol_hints: vec![ProtocolType::Unknown],
             functions: Vec::new(),
+            inheritance: Vec::new(),
+            storage_layout: Vec::new(),
         };
         assert_eq!(
             aggregate_protocol_hints(&[unknown_only]),

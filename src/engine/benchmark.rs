@@ -937,6 +937,7 @@ enum ReplayCacheSelection {
 struct PreparedReplayCache {
     snapshot: ForkDbCacheSnapshot,
     synthetic_profile: bool,
+    permissive_missing_state: bool,
 }
 
 impl PreparedReplayCache {
@@ -971,9 +972,9 @@ fn prepare_replay_cache<F>(
 where
     F: FnOnce(&ForkDbCacheSnapshot) -> Result<()>,
 {
-    let (snapshot, synthetic_profile) = match selection {
-        ReplayCacheSelection::ProfileSynthetic(snapshot) => (snapshot, true),
-        ReplayCacheSelection::Explicit(snapshot) => (snapshot, false),
+    let (snapshot, synthetic_profile, permissive_missing_state) = match selection {
+        ReplayCacheSelection::ProfileSynthetic(snapshot) => (snapshot, true, true),
+        ReplayCacheSelection::Explicit(snapshot) => (snapshot, false, false),
     };
     snapshot
         .verify_content_digest()
@@ -994,6 +995,7 @@ where
     Ok(PreparedReplayCache {
         snapshot,
         synthetic_profile,
+        permissive_missing_state,
     })
 }
 
@@ -2254,6 +2256,7 @@ impl ValidationRunner {
                 Some(PreparedReplayCache {
                     snapshot,
                     synthetic_profile: true,
+                    permissive_missing_state: false,
                 })
             }
             (true, Some(ReplayCacheSelection::ProfileSynthetic(_))) => {
@@ -2296,9 +2299,11 @@ impl ValidationRunner {
             prepared_replay_cache
         {
             let synthetic_profile = !cache.production_eligible();
-            proof_base = ChainState::Evm(CacheDB::new(ForkDb::from_cache_snapshot(
-                cache.snapshot.clone(),
-            )));
+            let snapshot_db = ForkDb::from_cache_snapshot(cache.snapshot.clone());
+            if cache.permissive_missing_state {
+                snapshot_db.allow_missing_offline_state();
+            }
+            proof_base = ChainState::Evm(CacheDB::new(snapshot_db));
             let replay = if synthetic_profile {
                 replay_verifier.replay_with_economic_views(
                     &proof_base,
@@ -2714,9 +2719,11 @@ fn execute_blind_rediscovery_benchmark(
         prepared_replay_cache
     {
         let synthetic_profile = !cache.production_eligible();
-        proof_base = ChainState::Evm(CacheDB::new(ForkDb::from_cache_snapshot(
-            cache.snapshot.clone(),
-        )));
+        let snapshot_db = ForkDb::from_cache_snapshot(cache.snapshot.clone());
+        if cache.permissive_missing_state {
+            snapshot_db.allow_missing_offline_state();
+        }
+        proof_base = ChainState::Evm(CacheDB::new(snapshot_db));
         let replay = if synthetic_profile {
             replay_verifier.replay_with_economic_views(
                 &proof_base,
@@ -5216,12 +5223,14 @@ success_criteria = ["expected_finding", "invariant_violation"]
                 ..AccountInfo::default()
             },
         );
+        cache_db.cache_account(Address::ZERO, AccountInfo::default());
         cache_db.cache_account(
             target,
             AccountInfo::default().with_code(Bytecode::new_raw(
                 vec![0x60, 0x01, 0x60, 0x00, 0x55, 0x00].into(),
             )),
         );
+        cache_db.cache_storage(target, Default::default(), Default::default());
         let mut snapshot = cache_db.cache_snapshot();
         snapshot.block_tag = "123".to_string();
         snapshot.provenance = ForkCacheProvenance {

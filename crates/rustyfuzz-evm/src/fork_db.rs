@@ -398,12 +398,24 @@ pub struct ForkDb {
     inner: Arc<ForkDbInner>,
 }
 
+struct CachedRpcClient {
+    rpc_url: String,
+    options: Option<(Duration, usize)>,
+    api_key_fingerprint: u64,
+    resolved: String,
+    client: reqwest::blocking::Client,
+}
+
 struct ForkDbInner {
     rpc_url: Option<String>,
     block_tag: String,
     allow_loopback: bool,
     rpc_options: Option<(Duration, usize)>,
+    http_client: Mutex<Option<CachedRpcClient>>,
     provenance: Mutex<ForkCacheProvenance>,
+    /// True only for synthetic in-memory databases (`ForkDb::empty`). Captured
+    /// offline snapshots stay strict and fail closed on uncaptured state.
+    allow_missing_as_empty: std::sync::atomic::AtomicBool,
     accounts: Mutex<HashMap<Address, Option<AccountInfo>>>,
     code_by_hash: Mutex<HashMap<B256, Bytecode>>,
     storage: Mutex<HashMap<(Address, StorageKey), StorageValue>>,
@@ -430,7 +442,20 @@ impl Default for ForkDb {
 
 impl ForkDb {
     pub fn empty() -> Self {
-        Self::new_offline("latest")
+        let db = Self::new_offline("latest");
+        db.inner
+            .allow_missing_as_empty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        db
+    }
+
+    /// Allow missing account/storage reads to mean empty/zero. Use only for
+    /// synthetic in-memory or explicitly synthetic benchmark state, never for a
+    /// captured offline snapshot.
+    pub fn allow_missing_offline_state(&self) {
+        self.inner
+            .allow_missing_as_empty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn new_for_test(
@@ -466,7 +491,9 @@ impl ForkDb {
                 block_tag,
                 allow_loopback: test_loopback_allowed(),
                 rpc_options: None,
+                http_client: Mutex::new(None),
                 provenance: Mutex::new(provenance),
+                allow_missing_as_empty: std::sync::atomic::AtomicBool::new(false),
                 accounts: Mutex::new(HashMap::new()),
                 code_by_hash: Mutex::new(HashMap::new()),
                 storage: Mutex::new(HashMap::new()),
@@ -488,7 +515,12 @@ impl ForkDb {
                 block_tag: i.block_tag.clone(),
                 allow_loopback: i.allow_loopback,
                 rpc_options: i.rpc_options,
+                http_client: Mutex::new(None),
                 provenance: Mutex::new(i.provenance.lock().clone()),
+                allow_missing_as_empty: std::sync::atomic::AtomicBool::new(
+                    i.allow_missing_as_empty
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                ),
                 accounts: Mutex::new(i.accounts.lock().clone()),
                 code_by_hash: Mutex::new(i.code_by_hash.lock().clone()),
                 storage: Mutex::new(i.storage.lock().clone()),
@@ -531,11 +563,13 @@ impl ForkDb {
                 block_tag,
                 allow_loopback: false,
                 rpc_options: None,
+                http_client: Mutex::new(None),
                 provenance: Mutex::new(ForkCacheProvenance {
                     provider_sanitized: String::new(),
                     block_number,
                     ..ForkCacheProvenance::default()
                 }),
+                allow_missing_as_empty: std::sync::atomic::AtomicBool::new(false),
                 accounts: Mutex::new(HashMap::new()),
                 code_by_hash: Mutex::new(HashMap::new()),
                 storage: Mutex::new(HashMap::new()),
@@ -829,8 +863,8 @@ impl ForkDb {
             "method": method,
             "params": params,
         });
-        let response =
-            rpc_on_blocking_thread(rpc_url.clone(), request, addresses, self.inner.rpc_options)?;
+        let (client, options) = self.cached_rpc_client(rpc_url, &addresses)?;
+        let response = rpc_on_blocking_thread(client, rpc_url.clone(), request, options)?;
         if let Some(error) = response.get("error") {
             let kind = classify_rpc_failure(&error.to_string(), None);
             return Err(ForkDbError::Classified {
@@ -848,6 +882,116 @@ impl ForkDb {
         .map_err(|_| ForkDbError::Decode("invalid JSON-RPC response".to_string()))
     }
 
+    fn cached_rpc_client(
+        &self,
+        rpc_url: &str,
+        addresses: &[std::net::SocketAddr],
+    ) -> Result<(reqwest::blocking::Client, Option<(Duration, usize)>), ForkDbError> {
+        use std::hash::{Hash, Hasher};
+        let options = self.inner.rpc_options;
+        let api_key = std::env::var("RUSTYFUZZ_RPC_API_KEY").ok();
+        let mut key_hasher = std::collections::hash_map::DefaultHasher::new();
+        api_key.hash(&mut key_hasher);
+        let api_key_fingerprint = key_hasher.finish();
+        let resolved = format!("{addresses:?}");
+        {
+            let cached = self.inner.http_client.lock();
+            if let Some(cached) = cached.as_ref() {
+                if cached.rpc_url == rpc_url
+                    && cached.options == options
+                    && cached.api_key_fingerprint == api_key_fingerprint
+                    && cached.resolved == resolved
+                {
+                    return Ok((cached.client.clone(), options));
+                }
+            }
+        }
+        let client = build_rpc_client(rpc_url, addresses, options, api_key.as_deref())?;
+        *self.inner.http_client.lock() = Some(CachedRpcClient {
+            rpc_url: rpc_url.to_string(),
+            options,
+            api_key_fingerprint,
+            resolved,
+            client: client.clone(),
+        });
+        Ok((client, options))
+    }
+
+    /// Sends several JSON-RPC calls in one HTTP request and returns results in
+    /// request order. Ids are matched explicitly so a reordered or partial
+    /// response fails closed instead of silently attaching values to the wrong
+    /// method.
+    fn rpc_batch(&self, calls: &[(&str, Value)]) -> Result<Vec<Value>, ForkDbError> {
+        let Some(rpc_url) = &self.inner.rpc_url else {
+            return Err(ForkDbError::Rpc("offline fork database miss".to_string()));
+        };
+        let (_, addresses) = resolve_rpc_url(rpc_url, self.inner.allow_loopback)
+            .map_err(|error| ForkDbError::Rpc(format!("invalid RPC URL: {error}")))?;
+        reserve_thread_rpc_call()?;
+        let requests: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (method, params))| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": index + 1,
+                    "method": method,
+                    "params": params,
+                })
+            })
+            .collect();
+        let (client, options) = self.cached_rpc_client(rpc_url, &addresses)?;
+        let response =
+            rpc_on_blocking_thread(client, rpc_url.clone(), Value::Array(requests), options)?;
+        let items = response.as_array().ok_or_else(|| {
+            ForkDbError::Decode("JSON-RPC batch response is not an array".to_string())
+        })?;
+        if items.len() != calls.len() {
+            return Err(ForkDbError::Decode(format!(
+                "JSON-RPC batch returned {} result(s) for {} call(s)",
+                items.len(),
+                calls.len()
+            )));
+        }
+        let mut results: Vec<Option<Value>> = vec![None; calls.len()];
+        for item in items {
+            let id = item.get("id").and_then(Value::as_u64).ok_or_else(|| {
+                ForkDbError::Decode("JSON-RPC batch item has no numeric id".to_string())
+            })?;
+            if id == 0 || id as usize > calls.len() {
+                return Err(ForkDbError::Decode(
+                    "JSON-RPC batch item id is out of range".to_string(),
+                ));
+            }
+            let index = id as usize - 1;
+            if results[index].is_some() {
+                return Err(ForkDbError::Decode(
+                    "JSON-RPC batch returned a duplicate id".to_string(),
+                ));
+            }
+            if let Some(error) = item.get("error") {
+                let kind = classify_rpc_failure(&error.to_string(), None);
+                return Err(ForkDbError::Classified {
+                    kind,
+                    message: safe_rpc_failure_message(kind),
+                });
+            }
+            let result = item
+                .get("result")
+                .cloned()
+                .ok_or_else(|| ForkDbError::Decode("missing JSON-RPC result".to_string()))?;
+            results[index] = Some(result);
+        }
+        results
+            .into_iter()
+            .map(|result| {
+                result.ok_or_else(|| {
+                    ForkDbError::Decode("JSON-RPC batch response is missing an id".to_string())
+                })
+            })
+            .collect()
+    }
+
     fn known_historical_limit(&self) -> Option<u64> {
         parse_block_tag_number(&self.inner.block_tag)
             .or_else(|| self.inner.provenance.lock().block_number)
@@ -860,59 +1004,58 @@ impl ForkDb {
     }
 }
 
+fn build_rpc_client(
+    rpc_url: &str,
+    addresses: &[std::net::SocketAddr],
+    options: Option<(Duration, usize)>,
+    api_key: Option<&str>,
+) -> Result<reqwest::blocking::Client, ForkDbError> {
+    let (timeout, _) = options.unwrap_or_else(|| (fork_rpc_timeout(), fork_rpc_retries()));
+    let host = reqwest::Url::parse(rpc_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .ok_or_else(|| ForkDbError::Rpc("invalid RPC URL".to_string()))?;
+    let mut client_builder = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .pool_max_idle_per_host(8)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&host, addresses)
+        .user_agent("rusty-fuzz-fork-db/0.1");
+    if api_key.is_some_and(|value| !value.trim().is_empty()) {
+        let allowed_origins = crate::rpc_url::rpc_api_key_allowed_origins()
+            .map_err(|error| ForkDbError::Rpc(error.to_string()))?;
+        match crate::rpc_url::rpc_api_key_header(rpc_url, api_key, &allowed_origins) {
+            Ok(Some(authorization)) => {
+                let value =
+                    reqwest::header::HeaderValue::from_str(&authorization).map_err(|_| {
+                        ForkDbError::Rpc(
+                            "RPC API key contains invalid header characters".to_string(),
+                        )
+                    })?;
+                let mut headers = reqwest::header::HeaderMap::new();
+                headers.insert(reqwest::header::AUTHORIZATION, value);
+                client_builder = client_builder.default_headers(headers);
+            }
+            Ok(None) => {}
+            Err(error) => return Err(ForkDbError::Rpc(error.to_string())),
+        }
+    }
+    client_builder
+        .build()
+        .map_err(|_| ForkDbError::Rpc("RPC client configuration failed".to_string()))
+}
+
 fn rpc_on_blocking_thread(
+    client: reqwest::blocking::Client,
     rpc_url: String,
     request: Value,
-    addresses: Vec<std::net::SocketAddr>,
     options: Option<(Duration, usize)>,
 ) -> Result<Value, ForkDbError> {
     thread::spawn(move || {
-        let (timeout, max_attempts) =
-            options.unwrap_or_else(|| (fork_rpc_timeout(), fork_rpc_retries()));
-        let host = reqwest::Url::parse(&rpc_url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .ok_or_else(|| ForkDbError::Rpc("invalid RPC URL".to_string()))?;
-        let mut client_builder = reqwest::blocking::Client::builder()
-            .timeout(timeout)
-            .pool_max_idle_per_host(0)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve_to_addrs(&host, &addresses)
-            .user_agent("rusty-fuzz-fork-db/0.1");
-        let api_key = std::env::var("RUSTYFUZZ_RPC_API_KEY").ok();
-        if api_key
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-        {
-            let allowed_origins = crate::rpc_url::rpc_api_key_allowed_origins()
-                .map_err(|error| ForkDbError::Rpc(error.to_string()))?;
-            match crate::rpc_url::rpc_api_key_header(&rpc_url, api_key.as_deref(), &allowed_origins)
-            {
-                Ok(Some(authorization)) => {
-                    let value =
-                        reqwest::header::HeaderValue::from_str(&authorization).map_err(|_| {
-                            ForkDbError::Rpc(
-                                "RPC API key contains invalid header characters".to_string(),
-                            )
-                        })?;
-                    let mut headers = reqwest::header::HeaderMap::new();
-                    headers.insert(reqwest::header::AUTHORIZATION, value);
-                    client_builder = client_builder.default_headers(headers);
-                }
-                Ok(None) => {
-                    // URL already carries its own credential (e.g. Infura/Alchemy path key);
-                    // sending a Bearer header would break the request. Proceed without one.
-                }
-                Err(error) => {
-                    return Err(ForkDbError::Rpc(error.to_string()));
-                }
-            }
-        }
-        let client = client_builder
-            .build()
-            .map_err(|_| ForkDbError::Rpc("RPC client configuration failed".to_string()))?;
+        let (_, max_attempts) = options.unwrap_or_else(|| (fork_rpc_timeout(), fork_rpc_retries()));
         let mut last_rpc_error = None;
+
         for attempt in 0..max_attempts {
             let mut response = match client.post(&rpc_url).json(&request).send() {
                 Ok(response) => response,
@@ -1173,20 +1316,41 @@ impl DatabaseRef for ForkDb {
         }
 
         let Some(_) = &self.inner.rpc_url else {
-            self.inner.accounts.lock().insert(address, None);
-            return Ok(None);
+            if self
+                .inner
+                .allow_missing_as_empty
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Ok(None);
+            }
+            return Err(ForkDbError::Classified {
+                kind: RpcFailureKind::Offline,
+                message: format!(
+                    "offline fork cache is missing account {address}; refusing to treat an uncaptured account as empty state (fail-closed; re-capture the snapshot)"
+                ),
+            });
         };
 
         let block = Value::String(self.inner.block_tag.clone());
-        let balance_hex: String = self.rpc(
-            "eth_getBalance",
-            json!([address.to_string(), block.clone()]),
-        )?;
-        let nonce_hex: String = self.rpc(
-            "eth_getTransactionCount",
-            json!([address.to_string(), block.clone()]),
-        )?;
-        let code_hex: String = self.rpc("eth_getCode", json!([address.to_string(), block]))?;
+        let address_text = address.to_string();
+        let batch = self.rpc_batch(&[
+            (
+                "eth_getBalance",
+                json!([address_text.clone(), block.clone()]),
+            ),
+            (
+                "eth_getTransactionCount",
+                json!([address_text.clone(), block.clone()]),
+            ),
+            ("eth_getCode", json!([address_text, block])),
+        ])?;
+        let balance_hex: String = serde_json::from_value(batch[0].clone())
+            .map_err(|_| ForkDbError::Decode("invalid eth_getBalance result".to_string()))?;
+        let nonce_hex: String = serde_json::from_value(batch[1].clone()).map_err(|_| {
+            ForkDbError::Decode("invalid eth_getTransactionCount result".to_string())
+        })?;
+        let code_hex: String = serde_json::from_value(batch[2].clone())
+            .map_err(|_| ForkDbError::Decode("invalid eth_getCode result".to_string()))?;
 
         let balance = hex_to_u256(&balance_hex)?;
         let nonce = hex_to_u64(&nonce_hex)?;
@@ -1233,8 +1397,19 @@ impl DatabaseRef for ForkDb {
         }
 
         let Some(_) = &self.inner.rpc_url else {
-            self.cache_storage(address, index, U256::ZERO);
-            return Ok(U256::ZERO);
+            if self
+                .inner
+                .allow_missing_as_empty
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Ok(StorageValue::ZERO);
+            }
+            return Err(ForkDbError::Classified {
+                kind: RpcFailureKind::Offline,
+                message: format!(
+                    "offline fork cache is missing storage slot {index} for account {address}; refusing to treat an uncaptured slot as zero (fail-closed; re-capture the snapshot)"
+                ),
+            });
         };
 
         let value_hex: String = self.rpc(
@@ -1403,7 +1578,7 @@ pub fn validate_block_hash(value: &str) -> Result<B256, ForkDbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
 
     #[test]
     fn detached_clone_does_not_leak_writes_into_the_shared_backend() {
@@ -1425,6 +1600,60 @@ mod tests {
             root.inner.storage.lock().get(&(addr, slot)),
             Some(&StorageValue::from(2u64))
         );
+    }
+
+    #[test]
+    fn basic_ref_batches_account_reads_into_one_http_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut request = vec![0; content_length];
+            reader.read_exact(&mut request).unwrap();
+            let parsed: Value = serde_json::from_slice(&request).unwrap();
+            let items = parsed.as_array().expect("batch request is an array");
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0]["method"], "eth_getBalance");
+            assert_eq!(items[1]["method"], "eth_getTransactionCount");
+            assert_eq!(items[2]["method"], "eth_getCode");
+            let body = serde_json::to_string(&json!([
+                {"jsonrpc": "2.0", "id": 1, "result": "0x2a"},
+                {"jsonrpc": "2.0", "id": 2, "result": "0x7"},
+                {"jsonrpc": "2.0", "id": 3, "result": "0x60016000"}
+            ]))
+            .unwrap();
+            write!(
+                stream.try_clone().unwrap(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+
+        let db = ForkDb::new_for_test(format!("http://{address}"), 16, Duration::from_secs(1), 1);
+        let info = db
+            .basic_ref(Address::repeat_byte(0x11))
+            .unwrap()
+            .expect("account should not be empty");
+        server.join().unwrap();
+        assert_eq!(info.balance, U256::from(0x2a));
+        assert_eq!(info.nonce, 7);
+        assert_eq!(info.code.expect("code").len(), 4);
     }
 
     #[test]
@@ -1497,6 +1726,54 @@ mod tests {
             "hash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         });
         assert!(parse_block_hash_response(Some(missing_number), 16).is_err());
+    }
+
+    #[test]
+    fn offline_missing_storage_slot_fails_closed_without_caching_zero() {
+        let offline = ForkDb::new_offline("0x10");
+        let address = Address::repeat_byte(0x41);
+        let slot = StorageKey::from(9u64);
+        let error = offline
+            .storage_ref(address, slot)
+            .expect_err("a missing offline storage slot must not become zero");
+        assert!(matches!(error.failure_kind(), RpcFailureKind::Offline));
+        assert!(error.to_string().contains("missing storage slot"));
+        assert!(offline.cache_snapshot().storage.is_empty());
+    }
+
+    #[test]
+    fn offline_missing_account_fails_closed_without_caching_empty() {
+        let offline = ForkDb::new_offline("0x10");
+        let address = Address::repeat_byte(0x42);
+        let error = offline
+            .basic_ref(address)
+            .expect_err("a missing offline account must not become empty state");
+        assert!(matches!(error.failure_kind(), RpcFailureKind::Offline));
+        assert!(error.to_string().contains("missing account"));
+        assert!(offline.cache_snapshot().accounts.is_empty());
+    }
+
+    #[test]
+    fn offline_recorded_absent_account_remains_valid_state() {
+        let offline = ForkDb::new_offline("0x10");
+        let address = Address::repeat_byte(0x43);
+        offline.inner.accounts.lock().insert(address, None);
+        assert_eq!(offline.basic_ref(address).unwrap(), None);
+    }
+
+    #[test]
+    fn cache_db_does_not_turn_missing_offline_state_into_valid_state() {
+        use revm::database::Database;
+        let mut cache = revm::database::CacheDB::new(ForkDb::new_offline("0x10"));
+        let address = Address::repeat_byte(0x44);
+        let err = cache
+            .basic(address)
+            .expect_err("CacheDB must propagate a missing offline account");
+        assert!(matches!(err.failure_kind(), RpcFailureKind::Offline));
+        let err = cache
+            .storage(address, StorageKey::from(5u64))
+            .expect_err("CacheDB must propagate a missing offline storage slot");
+        assert!(matches!(err.failure_kind(), RpcFailureKind::Offline));
     }
 
     #[test]

@@ -5,7 +5,9 @@ use crate::satori::types::{
     FoundryPocSpec, ProjectModel, ProofStatus, RustyFuzzJobSpec, ValidationStatus,
     ValidationVerdict, VulnerabilityHypothesis,
 };
-use crate::satori::validation::foundry_runner::{foundry_assertion_failure, maybe_run_forge_test};
+use crate::satori::validation::foundry_runner::{
+    foundry_assertion_failure, foundry_exploit_assertion_failure, maybe_run_forge_test,
+};
 use crate::satori::validation::rustyfuzz_runner::{
     execute_bounded_job, has_direct_rustyfuzz_context,
 };
@@ -93,28 +95,50 @@ pub async fn validate_jobs_async(
             poc.compile_attempted = tool_run.available;
             poc.compile_success = tool_run.available && tool_run.success;
             if tool_run.available && tool_run.success {
+                // Compilation alone is never exploit proof. Do not emit a
+                // proof status for a compiled-but-unproven PoC.
                 if direct_context {
                     verdict.reason.push_str(
-                        " Generated Foundry scaffold compiled separately; compilation is not exploit proof.",
+                        " Generated Foundry PoC compiled separately; compilation is not exploit proof.",
                     );
                 } else {
-                    verdict.status = ValidationStatus::FoundryCompiled;
-                    verdict.proof_status = ProofStatus::FoundryCompiled;
+                    verdict.status = ValidationStatus::FoundryPocGenerated;
+                    verdict.proof_status = ProofStatus::JobGeneratedOnly;
                     verdict.reason.push_str(
-                        " Foundry scaffold compiled locally; this is still not exploit proof without target-specific assertions.",
+                        " Generated Foundry PoC compiled locally, but the exploit assertion did not fail; compilation is not exploit proof.",
                     );
                 }
             } else if tool_run.available {
-                if foundry_assertion_failure(&tool_run) {
-                    verdict.status = ValidationStatus::FoundryTestSignal;
-                    verdict.proof_status = ProofStatus::HeuristicOnly;
+                if poc.executable_assertion && foundry_exploit_assertion_failure(&tool_run) {
+                    poc.assertion_failed = true;
+                    if !matches!(
+                        verdict.status,
+                        ValidationStatus::ValidatedLocal
+                            | ValidationStatus::ValidatedMinimized
+                            | ValidationStatus::ValidatedEconomicImpact
+                    ) {
+                        verdict.status = ValidationStatus::ValidatedLocal;
+                        verdict.proof_status = ProofStatus::FoundryTestFailedAsExpected;
+                        verdict.confidence_after_validation =
+                            verdict.confidence_after_validation.max(0.80);
+                    }
                     verdict.reason.push_str(
-                        " Foundry scaffold test assertion failed; this is not a compile result.",
+                        " Generated Foundry exploit assertion failed on the attack sequence; the PoC is valid for this assertion.",
+                    );
+                } else if foundry_assertion_failure(&tool_run) {
+                    // The generated exploit assertion marker is absent. A failed
+                    // attack step, fork setup, or compiler message is not proof.
+                    if !direct_context {
+                        verdict.status = ValidationStatus::FoundryPocGenerated;
+                        verdict.proof_status = ProofStatus::JobGeneratedOnly;
+                    }
+                    verdict.reason.push_str(
+                        " Foundry test failed without the generated exploit assertion marker; this is not exploit proof.",
                     );
                 } else if direct_context {
                     verdict
                         .reason
-                        .push_str(" Generated Foundry scaffold test or compilation failed; bounded execution status is unchanged.");
+                        .push_str(" Generated Foundry PoC test or compilation failed; bounded execution status is unchanged.");
                 } else {
                     verdict.status = ValidationStatus::FoundryFailedToCompile;
                     verdict.proof_status = ProofStatus::JobGeneratedOnly;
@@ -124,14 +148,14 @@ pub async fn validate_jobs_async(
                     ));
                 }
             } else if direct_context {
-                verdict
-                    .reason
-                    .push_str(" Generated Foundry scaffold could not be compiled because forge is unavailable.");
+                verdict.reason.push_str(
+                    " Generated Foundry PoC could not be compiled because forge is unavailable.",
+                );
             } else {
                 verdict.status = ValidationStatus::FoundryPocGenerated;
                 verdict.proof_status = ProofStatus::JobGeneratedOnly;
                 verdict.reason.push_str(
-                    " Foundry PoC scaffold was generated, but forge is unavailable; scaffold is not proof.",
+                    " Foundry PoC was generated, but forge is unavailable or blocked; it is not proof without a failing exploit assertion.",
                 );
             }
         } else if matches!(
@@ -143,10 +167,11 @@ pub async fn validate_jobs_async(
             );
         } else if !direct_context {
             verdict.status = ValidationStatus::FoundryPocGenerated;
-            verdict
-                .reason
-                .push_str(" Foundry PoC scaffold was generated for manual binding.");
+            verdict.reason.push_str(
+                " Foundry PoC was generated, but no executable exploit assertion was run.",
+            );
         }
+        enforce_exploit_assertion_rule(hypothesis, &mut verdict, &poc);
         pocs.push(poc);
         verdicts.push(verdict);
     }
@@ -164,4 +189,29 @@ pub async fn validate_jobs_async(
     .await
     .map_err(|error| anyhow::anyhow!("validation report worker failed: {error}"))??;
     Ok((verdicts, pocs))
+}
+
+/// Satori does not ask the model for a severity, so every validated finding is
+/// treated as High or Critical. Such a finding must have an executable
+/// assertion that actually failed on the exploit. Otherwise it is downgraded
+/// to a plausibility signal and the report cannot present it as validated.
+fn enforce_exploit_assertion_rule(
+    _hypothesis: &VulnerabilityHypothesis,
+    verdict: &mut ValidationVerdict,
+    poc: &FoundryPocSpec,
+) {
+    let validated = matches!(
+        verdict.status,
+        ValidationStatus::ValidatedLocal
+            | ValidationStatus::ValidatedMinimized
+            | ValidationStatus::ValidatedEconomicImpact
+    );
+    if validated && !(poc.executable_assertion && poc.assertion_failed) {
+        verdict.status = ValidationStatus::PlausibleUnvalidated;
+        verdict.proof_status = ProofStatus::HeuristicOnly;
+        verdict.confidence_after_validation = verdict.confidence_after_validation.min(0.49);
+        verdict.reason.push_str(
+            " High/Critical rule: a validated finding requires an executable Foundry assertion that failed on the exploit; the generated assertion is missing or did not fail.",
+        );
+    }
 }

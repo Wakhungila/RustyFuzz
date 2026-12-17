@@ -567,7 +567,7 @@ pub async fn run_prove_live(config: &Config, options: ProveLiveOptions) -> anyho
         seed_inputs_dir: None,
         auto_symseed_budget_secs: None,
         foundry_bootstrap: None,
-        compact_fork_state: false,
+        compact_fork_state: true,
         cores: None,
         require_seed_bundle,
         require_rpc_fork: true,

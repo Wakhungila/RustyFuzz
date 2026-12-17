@@ -328,11 +328,9 @@ fn require_llm_feature() -> SatoriResult<()> {
 mod tests {
     use super::*;
 
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn a_complete_live_target_is_accepted() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = crate::test_support::env_lock();
         let live = resolve_live_target(
             Some("0x1Cd97ee98f3423222f7B4CDdb383f2EE2907E628".to_string()),
             Some("https://arb-mainnet.g.alchemy.com/v2/example".to_string()),
@@ -349,7 +347,7 @@ mod tests {
 
     #[test]
     fn an_invalid_target_address_is_refused() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = crate::test_support::env_lock();
         for candidate in [
             "not-an-address",
             "0x1234",
@@ -370,7 +368,7 @@ mod tests {
 
     #[test]
     fn a_partial_live_configuration_is_refused() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = crate::test_support::env_lock();
         let error = resolve_live_target(
             Some("0x1Cd97ee98f3423222f7B4CDdb383f2EE2907E628".to_string()),
             Some("https://arb-mainnet.g.alchemy.com/v2/example".to_string()),
@@ -385,7 +383,7 @@ mod tests {
 
     #[test]
     fn an_insecure_rpc_url_is_refused() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = crate::test_support::env_lock();
         let error = resolve_live_target(
             Some("0x1Cd97ee98f3423222f7B4CDdb383f2EE2907E628".to_string()),
             Some("http://arb-mainnet.g.alchemy.com/v2/example".to_string()),
@@ -397,7 +395,7 @@ mod tests {
 
     #[test]
     fn the_rpc_url_can_come_from_the_environment() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = crate::test_support::env_lock();
         let previous = std::env::var_os("RUSTYFUZZ_RPC_URL");
         std::env::set_var(
             "RUSTYFUZZ_RPC_URL",

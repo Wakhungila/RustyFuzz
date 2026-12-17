@@ -357,6 +357,10 @@ pub async fn execute_bounded_job(
         ..HardenedDefiConfig::default()
     };
     let campaign_id = format!("satori-{job_id}-{}-{}", run_id, hypothesis_fingerprint(job));
+    let auto_invariants = run_dir.join("invariants.json");
+    let predicate_invariants = auto_invariants
+        .is_file()
+        .then(|| auto_invariants.to_string_lossy().into_owned());
     let config = fuzz_engine::Config {
         rpc_url: rpc_url.to_string(),
         fork_block,
@@ -371,14 +375,14 @@ pub async fn execute_bounded_job(
         seed_inputs_dir: None,
         auto_symseed_budget_secs: None,
         foundry_bootstrap: None,
-        compact_fork_state: false,
+        compact_fork_state: true,
         cores: None,
         require_seed_bundle: true,
         require_rpc_fork: true,
         allow_synthetic_fallback: false,
         hardened_defi: hardened,
         target_invariant_manifest: None,
-        predicate_invariants: None,
+        predicate_invariants,
         abi_path: None,
         max_execs: Some(job.max_execs),
         duration_secs: Some(job.duration_secs),

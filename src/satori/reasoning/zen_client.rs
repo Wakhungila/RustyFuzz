@@ -1,5 +1,6 @@
 //! OpenCode Zen's documented free chat-completion models. No paid fallback.
 //! Also supports NVIDIA API via NVIDIA_API_KEY env var.
+use crate::satori::budget::LlmBudget;
 use crate::satori::cache::{CachedResponse, ResponseCache};
 use crate::satori::error::SatoriResult;
 use crate::satori::fsutil::redact_source_text;
@@ -60,6 +61,16 @@ impl ZenClient {
         prompt: &str,
         model: &str,
     ) -> SatoriResult<(String, bool)> {
+        self.complete_json_for_with_budget(prompt, model, None)
+            .await
+    }
+
+    pub async fn complete_json_for_with_budget(
+        &self,
+        prompt: &str,
+        model: &str,
+        budget: Option<&LlmBudget>,
+    ) -> SatoriResult<(String, bool)> {
         let prompt = redact_prompt_for_external_transmission(prompt);
         let identity = format!("opencode-zen/chat-v1/{}", model);
         let key = ResponseCache::key(&identity, &prompt);
@@ -75,6 +86,9 @@ impl ZenClient {
             );
             validate_json(&cached.response_text)?;
             return Ok((cached.response_text, true));
+        }
+        if let Some(budget) = budget {
+            budget.reserve_provider_call(&prompt)?;
         }
         let response = complete_json_impl(model, &prompt).await?;
         validate_json(&response)?;
@@ -106,13 +120,22 @@ impl ZenClient {
         &self,
         prompt: &str,
         fallback_models: &[String],
+        budget: Option<&LlmBudget>,
     ) -> SatoriResult<(String, bool)> {
         let candidates = self.candidate_models(fallback_models);
         let mut last_error: Option<anyhow::Error> = None;
         for model in candidates {
-            match self.complete_json_for(prompt, &model).await {
+            match self
+                .complete_json_for_with_budget(prompt, &model, budget)
+                .await
+            {
                 Ok(result) => return Ok(result),
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    last_error = Some(error);
+                    if budget.is_some_and(LlmBudget::exhausted) {
+                        break;
+                    }
+                }
             }
         }
         Err(last_error.unwrap_or_else(|| {
@@ -565,8 +588,6 @@ fn extract_response_text(value: &serde_json::Value) -> SatoriResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "llm")]
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[test]
     fn external_prompt_redacts_credentials_before_transmission() {
         let prompt = "api_key = prompt-secret\nhttps://user:pass@rpc.example/v1?token=url-secret";
@@ -615,7 +636,7 @@ mod tests {
     #[cfg(feature = "llm")]
     #[test]
     fn missing_credentials_fail_with_actionable_error() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = crate::test_support::env_lock();
         let previous = std::env::var_os("OPENCODE_API_KEY");
         std::env::remove_var("OPENCODE_API_KEY");
         let result = zen_api_key();
@@ -882,7 +903,7 @@ mod tests {
 
         #[test]
         fn timeout_defaults_to_generous_and_is_overridable() {
-            let _lock = super::ENV_LOCK.lock().unwrap();
+            let _lock = crate::test_support::env_lock();
             let previous = std::env::var_os("NVIDIA_TIMEOUT_SECS");
             std::env::remove_var("NVIDIA_TIMEOUT_SECS");
             assert_eq!(nvidia_timeout().as_secs(), NVIDIA_DEFAULT_TIMEOUT_SECS);
@@ -904,7 +925,7 @@ mod tests {
 
         #[test]
         fn thinking_is_off_unless_explicitly_enabled() {
-            let _lock = super::ENV_LOCK.lock().unwrap();
+            let _lock = crate::test_support::env_lock();
             let previous = std::env::var_os("NVIDIA_ENABLE_THINKING");
             std::env::remove_var("NVIDIA_ENABLE_THINKING");
             assert!(!nvidia_enable_thinking());

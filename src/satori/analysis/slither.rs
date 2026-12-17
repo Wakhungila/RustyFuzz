@@ -349,10 +349,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     #[cfg(unix)]
-    use std::sync::{Mutex, MutexGuard, OnceLock};
-
-    #[cfg(unix)]
-    static FAKE_SLITHER_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    use std::sync::MutexGuard;
 
     #[cfg(unix)]
     struct FakeSlither {
@@ -376,10 +373,7 @@ mod tests {
         /// that finding existed. A fake `slither` that writes a valid
         /// artifact but exits nonzero reproduces exactly that shape.
         fn install_with_exit_code(exit_code: u8) -> SatoriResult<Self> {
-            let lock = FAKE_SLITHER_ENV_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .map_err(|_| anyhow::anyhow!("fake slither environment lock poisoned"))?;
+            let lock = crate::test_support::env_lock();
             let bin_dir = std::env::temp_dir().join(format!(
                 "rustyfuzz-satori-fake-slither-{}",
                 Uuid::new_v4().simple()

@@ -32,6 +32,24 @@ pub fn build_function_packets(
                 .collect::<Vec<_>>()
                 .join(" "),
         ])?;
+        let external_findings = analysis
+            .external_findings
+            .iter()
+            .filter(|finding| {
+                let contract_match = finding
+                    .contract
+                    .as_ref()
+                    .is_none_or(|contract| contract.eq_ignore_ascii_case(&function.contract));
+                let file_match = finding.file.as_ref().is_none_or(|file| {
+                    let file = file.replace('\\', "/");
+                    let function_file = function.file.to_string_lossy().replace('\\', "/");
+                    file.ends_with(&function_file) || function_file.ends_with(&file)
+                });
+                contract_match && file_match
+            })
+            .take(16)
+            .cloned()
+            .collect::<Vec<_>>();
         let packet = FunctionPacket {
             detector_evidence: function.detector_signals.clone(),
             protocol_context: protocol_model_for_function(project, &function),
@@ -41,6 +59,7 @@ pub fn build_function_packets(
                 .collect(),
             relevant_memories: memories,
             known_bug_classes: bug_class_library(),
+            external_findings,
             output_constraints: vec![
                 "Return strict JSON only.".to_string(),
                 "Do not invent missing contracts or functions.".to_string(),

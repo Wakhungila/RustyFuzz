@@ -1285,11 +1285,27 @@ fn fork_db_offline_cache_serves_account_code_and_storage() {
         .code_by_hash_ref(code_hash)
         .expect("code lookup")
         .is_empty());
-    assert_eq!(db.basic_ref(addr(0x98)).expect("missing account"), None);
-    assert_eq!(
-        db.storage_ref(address, U256::from(4))
-            .expect("missing storage"),
-        U256::ZERO
+    assert!(
+        db.basic_ref(addr(0x98)).is_err(),
+        "a missing offline account must fail closed"
+    );
+    assert!(
+        db.storage_ref(address, U256::from(4)).is_err(),
+        "a missing offline storage slot must fail closed instead of becoming zero"
+    );
+    assert!(
+        !db.cache_snapshot()
+            .accounts
+            .iter()
+            .any(|entry| entry.address == addr(0x98)),
+        "a failed lookup must not be cached as an empty account"
+    );
+    assert!(
+        !db.cache_snapshot()
+            .storage
+            .iter()
+            .any(|entry| entry.address == address && entry.slot == U256::from(4)),
+        "a failed lookup must not be cached as a zero slot"
     );
 }
 

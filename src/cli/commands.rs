@@ -125,7 +125,13 @@ pub enum Command {
         /// Compact the warm fork state into the Arc-shared ForkDb backend once,
         /// then per-input clone the compacted CacheDB (empty cache + Arc).
         /// Measured 278x throughput win at 50k cached slots.
-        #[arg(long, default_value_t = false)]
+        #[arg(
+            long,
+            default_value_t = true,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
         compact_fork_state: bool,
         #[arg(long)]
         abi: Option<String>,

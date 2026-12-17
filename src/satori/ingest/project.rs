@@ -123,7 +123,7 @@ fn source_file(root: &Path, file: &Path, extension: &str) -> SatoriResult<Source
         bytes,
         text: Some(redact_source_text(&read_lossy_limited(
             &canonical_file,
-            128_000,
+            crate::satori::fsutil::MAX_INGEST_FILE_BYTES as usize,
         )?)),
     })
 }

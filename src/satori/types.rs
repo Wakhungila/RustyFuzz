@@ -23,6 +23,15 @@ pub struct SatoriConfig {
     pub max_hypotheses_total: usize,
     #[serde(default = "default_max_jobs")]
     pub max_jobs: usize,
+    /// Maximum provider model calls in flight at the same time.
+    #[serde(default = "default_max_parallel_llm_calls")]
+    pub max_parallel_llm_calls: usize,
+    /// Hard cap on provider model calls, including fallback attempts.
+    #[serde(default = "default_max_llm_calls")]
+    pub max_llm_calls: usize,
+    /// Hard cap on reserved provider tokens (input + worst-case output).
+    #[serde(default = "default_max_llm_total_tokens")]
+    pub max_llm_total_tokens: usize,
     pub min_confidence: f64,
     pub validate: bool,
     pub generate_jobs: bool,
@@ -65,6 +74,9 @@ impl Default for SatoriConfig {
             max_hypotheses_per_function: 2,
             max_hypotheses_total: 32,
             max_jobs: 32,
+            max_parallel_llm_calls: default_max_parallel_llm_calls(),
+            max_llm_calls: default_max_llm_calls(),
+            max_llm_total_tokens: default_max_llm_total_tokens(),
             min_confidence: 0.4,
             validate: false,
             generate_jobs: true,
@@ -120,6 +132,8 @@ pub struct StaticAnalysisBundle {
     pub contracts: Vec<ContractSummary>,
     pub functions: Vec<FunctionSummary>,
     pub detector_signals: Vec<DetectorSignal>,
+    #[serde(default)]
+    pub external_findings: Vec<ExternalFinding>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +154,35 @@ pub struct ContractSummary {
     pub file: PathBuf,
     pub protocol_hints: Vec<ProtocolType>,
     pub functions: Vec<String>,
+    #[serde(default)]
+    pub inheritance: Vec<String>,
+    #[serde(default)]
+    pub storage_layout: Vec<StorageLayoutEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageLayoutEntry {
+    pub label: String,
+    pub slot: String,
+    pub offset: u64,
+    pub type_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalFinding {
+    pub tool: String,
+    pub rule: String,
+    pub severity: String,
+    pub confidence: String,
+    pub description: String,
+    #[serde(default)]
+    pub contract: Option<String>,
+    #[serde(default)]
+    pub function: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub line: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,6 +317,8 @@ pub struct FunctionPacket {
     pub relevant_memories: Vec<MemoryEvent>,
     pub known_bug_classes: Vec<String>,
     pub detector_evidence: Vec<DetectorSignal>,
+    #[serde(default)]
+    pub external_findings: Vec<ExternalFinding>,
     pub output_constraints: Vec<String>,
 }
 
@@ -369,6 +414,18 @@ fn default_max_jobs() -> usize {
     32
 }
 
+fn default_max_parallel_llm_calls() -> usize {
+    4
+}
+
+fn default_max_llm_calls() -> usize {
+    128
+}
+
+fn default_max_llm_total_tokens() -> usize {
+    2_000_000
+}
+
 fn default_job_max_execs() -> u64 {
     256
 }
@@ -384,6 +441,14 @@ pub struct FoundryPocSpec {
     pub generated: bool,
     pub compile_attempted: bool,
     pub compile_success: bool,
+    /// True only when the generated test contains an executable assertion that
+    /// is meant to fail when the exploit succeeds.
+    #[serde(default)]
+    pub executable_assertion: bool,
+    /// True only when the exploit assertion failed during execution. A compiled
+    /// or passing test is not proof.
+    #[serde(default)]
+    pub assertion_failed: bool,
     pub notes: Vec<String>,
 }
 
@@ -450,6 +515,8 @@ pub struct SatoriReport {
     pub jobs: Vec<RustyFuzzJobSpec>,
     pub foundry_pocs: Vec<FoundryPocSpec>,
     pub validation_verdicts: Vec<ValidationVerdict>,
+    #[serde(default)]
+    pub external_findings: Vec<ExternalFinding>,
     pub budget: BudgetReport,
     pub next_steps: Vec<String>,
 }
@@ -476,7 +543,7 @@ pub struct MemoryEvent {
     pub artifact: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DetectorSignal {
     pub detector: String,
     pub tag: String,

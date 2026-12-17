@@ -2,12 +2,16 @@ use crate::satori::error::SatoriResult;
 use crate::satori::fsutil::{
     canonical_run_dir_path, ensure_dir, reject_symlink_components, sha256_hex, write_text_in_run,
 };
-use crate::satori::types::{FoundryPocSpec, RustyFuzzJobSpec, VulnerabilityHypothesis};
+use crate::satori::types::{AttackStep, FoundryPocSpec, RustyFuzzJobSpec, VulnerabilityHypothesis};
+use crate::satori::validation::sequence_resolver::default_attacker;
+use revm::primitives::{Address, U256};
 use serde::Serialize;
 use std::path::Path;
+use std::str::FromStr;
 use uuid::Uuid;
 
 const MAX_HYPOTHESIS_DATA_BYTES: usize = 16_384;
+pub const EXPLOIT_ASSERTION_MARKER: &str = "SATORI_EXPLOIT_ASSERTION_FAILED";
 
 #[derive(Serialize)]
 struct PocSummary {
@@ -17,6 +21,20 @@ struct PocSummary {
     evidence_count: usize,
     attack_step_count: usize,
     validation_step_count: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedStep {
+    actor: Address,
+    target: Address,
+    value: U256,
+    calldata: String,
+}
+
+struct RenderedPoc {
+    content: String,
+    executable_assertion: bool,
+    resolved_steps: usize,
 }
 
 pub fn generate_foundry_poc(
@@ -39,39 +57,59 @@ pub fn generate_foundry_poc(
         .join("foundry_poc")
         .join(format!("{file_name}.t.sol"));
     ensure_dir(path.parent().expect("PoC path has a parent"))?;
-    let content = render_poc(hypothesis, job)?;
+    let rendered = render_poc(hypothesis, job)?;
     write_text_in_run(
         &run_dir,
         Path::new("foundry_poc")
             .join(format!("{file_name}.t.sol"))
             .as_path(),
-        &content,
+        &rendered.content,
     )?;
     let canonical_path = path.canonicalize()?;
     let report_path = canonical_path
         .strip_prefix(&run_dir)
         .map_err(|_| anyhow::anyhow!("generated Foundry PoC escaped the Satori run directory"))?
         .to_path_buf();
+    let mut notes = vec![
+        format!("Bug class: {}", safe_bug_class(&hypothesis.bug_class)),
+        format!(
+            "Resolved attack steps embedded in the test: {} of {}.",
+            rendered.resolved_steps,
+            job.map(|job| job.sequence_template.len())
+                .filter(|len| *len > 0)
+                .unwrap_or(hypothesis.attack_sequence.len())
+        ),
+    ];
+    if rendered.executable_assertion {
+        notes.push(format!(
+            "Executable assertion present: the test fails with {EXPLOIT_ASSERTION_MARKER} only if the attack sequence succeeds and attacker ETH increases."
+        ));
+        notes.push(
+            "A compiled test is not proof. Proof requires the exploit assertion to fail during execution."
+                .to_string(),
+        );
+    } else {
+        notes.push(
+            "Not executable: the attack sequence is missing a resolved 0x target, actor, or calldata. This file is a template, not proof."
+                .to_string(),
+        );
+    }
     Ok(FoundryPocSpec {
-        hypothesis_id: hypothesis_ref,
+        hypothesis_id: hypothesis.id.clone(),
         path: report_path,
         generated: true,
         compile_attempted: false,
         compile_success: false,
-        notes: vec![
-            "Scaffold generated from a fixed template; only bounded non-secret metadata is embedded."
-                .to_string(),
-            "Target and actor addresses are intentionally fixed placeholders for manual binding."
-                .to_string(),
-            format!("Bug class: {}", safe_bug_class(&hypothesis.bug_class)),
-        ],
+        executable_assertion: rendered.executable_assertion,
+        assertion_failed: false,
+        notes,
     })
 }
 
 fn render_poc(
     hypothesis: &VulnerabilityHypothesis,
-    _job: Option<&RustyFuzzJobSpec>,
-) -> SatoriResult<String> {
+    job: Option<&RustyFuzzJobSpec>,
+) -> SatoriResult<RenderedPoc> {
     let summary = PocSummary {
         hypothesis_ref: format!("hypothesis-{}", &sha256_hex(hypothesis.id.as_bytes())[..16]),
         bug_class: safe_bug_class(&hypothesis.bug_class),
@@ -85,29 +123,234 @@ fn render_poc(
         anyhow::bail!("hypothesis summary exceeds the fixed PoC data limit");
     }
     let escaped_data = escape_sol_string(&hypothesis_data)?;
-    Ok(format!(
+    let total_steps = job
+        .map(|job| job.sequence_template.len())
+        .filter(|len| *len > 0)
+        .unwrap_or(hypothesis.attack_sequence.len());
+
+    let Some(steps) = resolve_steps(hypothesis, job) else {
+        return Ok(RenderedPoc {
+            content: unbound_template(&escaped_data),
+            executable_assertion: false,
+            resolved_steps: 0,
+        });
+    };
+
+    let actors = unique_actors(&steps);
+    let mut content = String::new();
+    content.push_str("// SPDX-License-Identifier: UNLICENSED\n");
+    content.push_str("pragma solidity ^0.8.20;\n\n");
+    content.push_str("import \"forge-std/Test.sol\";\n\n");
+    content.push_str("contract SatoriPoC is Test {\n");
+    content.push_str(&format!(
+        "    string internal constant HYPOTHESIS_DATA = \"{escaped_data}\";\n"
+    ));
+    for (index, actor) in actors.iter().enumerate() {
+        content.push_str(&format!(
+            "    address internal constant SATORI_ACTOR_{index} = {};\n",
+            addr_literal(*actor)
+        ));
+    }
+    content.push_str("    uint256 internal satoriAttackerEthBefore;\n\n");
+    content.push_str("    function setUp() public {\n");
+    if let Some(job) = job {
+        if let Some(block) = job.fork_block {
+            if job.fork_rpc_url.is_some() {
+                content.push_str(&format!(
+                    "        vm.createSelectFork(vm.envString(\"RUSTYFUZZ_RPC_URL\"), {block});\n"
+                ));
+            }
+        } else if job.fork_rpc_url.is_some() {
+            content.push_str("        vm.createSelectFork(vm.envString(\"RUSTYFUZZ_RPC_URL\"));\n");
+        }
+    }
+    for (index, actor) in actors.iter().enumerate() {
+        let needed: U256 = steps
+            .iter()
+            .filter(|step| step.actor == *actor)
+            .fold(U256::ZERO, |total, step| total.saturating_add(step.value));
+        if !needed.is_zero() {
+            content.push_str(&format!(
+                "        vm.deal(SATORI_ACTOR_{index}, SATORI_ACTOR_{index}.balance + 0x{:x});\n",
+                needed
+            ));
+        }
+    }
+    content.push_str("        satoriAttackerEthBefore = _satoriAttackerEth();\n");
+    content.push_str("    }\n\n");
+    content.push_str("    function _satoriAttackerEth() internal view returns (uint256 total) {\n");
+    for (index, _) in actors.iter().enumerate() {
+        content.push_str(&format!("        total += SATORI_ACTOR_{index}.balance;\n"));
+    }
+    content.push_str("    }\n\n");
+    content.push_str("    function test_satori_hypothesis() public {\n");
+    for (index, step) in steps.iter().enumerate() {
+        content.push_str(&format!(
+            "        // Attack step {index}.\n        vm.prank(address({}));\n",
+            addr_literal(step.actor)
+        ));
+        content.push_str(&format!(
+            "        (bool satoriOk{index}, ) = address({}).call{{value: 0x{:x}}}(hex\"{}\");\n",
+            addr_literal(step.target),
+            step.value,
+            step.calldata
+        ));
+        content.push_str(&format!(
+            "        require(satoriOk{index}, \"Satori attack step {index} reverted\");\n"
+        ));
+    }
+    content.push_str("        uint256 satoriAttackerEthAfter = _satoriAttackerEth();\n");
+    content.push_str(&format!(
+        "        assertLe(satoriAttackerEthAfter, satoriAttackerEthBefore, \"{EXPLOIT_ASSERTION_MARKER}: attacker ETH balance increased\");\n"
+    ));
+    content.push_str("    }\n");
+    content.push_str("}\n");
+    Ok(RenderedPoc {
+        content,
+        executable_assertion: true,
+        resolved_steps: total_steps.min(steps.len()),
+    })
+}
+
+fn resolve_steps(
+    hypothesis: &VulnerabilityHypothesis,
+    job: Option<&RustyFuzzJobSpec>,
+) -> Option<Vec<ResolvedStep>> {
+    let steps: &[AttackStep] = job
+        .map(|job| job.sequence_template.as_slice())
+        .filter(|steps| !steps.is_empty())
+        .unwrap_or(&hypothesis.attack_sequence);
+    if steps.is_empty() {
+        return None;
+    }
+    let job_target = job
+        .and_then(|job| job.target_contract.as_deref())
+        .and_then(parse_address);
+    let hypothesis_target = hypothesis
+        .affected_contracts
+        .iter()
+        .find_map(|value| parse_address(value));
+    let mut resolved = Vec::with_capacity(steps.len());
+    for step in steps {
+        let actor = parse_address(&step.actor)
+            .or_else(|| is_generic_attacker(&step.actor).then(default_attacker))?;
+        let target = step
+            .target
+            .as_deref()
+            .and_then(parse_address)
+            .or(job_target)
+            .or(hypothesis_target)?;
+        if target == Address::ZERO {
+            return None;
+        }
+        let calldata = step.calldata_hint.as_deref().and_then(normalize_calldata)?;
+        let value = match step.value_hint.as_deref() {
+            Some(raw) => parse_value(raw)?,
+            None => U256::ZERO,
+        };
+        resolved.push(ResolvedStep {
+            actor,
+            target,
+            value,
+            calldata,
+        });
+    }
+    Some(resolved)
+}
+
+fn unbound_template(escaped_data: &str) -> String {
+    format!(
         r#"// SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.20;
 
 import "forge-std/Test.sol";
 
 contract SatoriPoC is Test {{
-    address internal targetAddress;
-    address internal actorAddress;
-    bytes internal stepCalldata;
-    string internal hypothesisData;
+    string internal constant HYPOTHESIS_DATA = "{escaped_data}";
 
-    function setUp() public {{
-        targetAddress = address(0);
-        actorAddress = address(0);
-        stepCalldata = hex"";
-        hypothesisData = "{escaped_data}";
+    function test_satori_hypothesis_unbound() public pure {{
+        revert("Satori PoC needs a resolved target, actor, and calldata; this template is not proof");
     }}
-
-    function test_satori_hypothesis() public pure {{}}
 }}
 "#
-    ))
+    )
+}
+
+fn unique_actors(steps: &[ResolvedStep]) -> Vec<Address> {
+    let mut actors = Vec::new();
+    for step in steps {
+        if !actors.contains(&step.actor) {
+            actors.push(step.actor);
+        }
+    }
+    actors
+}
+
+fn is_generic_attacker(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "attacker" | "malicious_user" | "malicious user" | "exploiter" | "hacker"
+    )
+}
+
+fn parse_address(value: &str) -> Option<Address> {
+    let trimmed = value.trim();
+    Address::from_str(trimmed)
+        .ok()
+        .filter(|address| *address != Address::ZERO)
+        .or_else(|| {
+            // Accept a role plus an embedded address, matching the sequence resolver.
+            let start = trimmed.find("0x")?;
+            let candidate = trimmed[start..].chars().take(42).collect::<String>();
+            Address::from_str(&candidate)
+                .ok()
+                .filter(|address| *address != Address::ZERO)
+        })
+}
+
+fn normalize_calldata(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let hex_part = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))?;
+    if hex_part.len() < 8 || hex_part.len() % 2 != 0 {
+        return None;
+    }
+    if !hex_part
+        .chars()
+        .all(|character| character.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(hex_part.to_ascii_lowercase())
+}
+
+fn parse_value(value: &str) -> Option<U256> {
+    let trimmed = value.trim();
+    if let Some(hex_value) = trimmed.strip_prefix("0x") {
+        U256::from_str_radix(hex_value, 16).ok()
+    } else {
+        U256::from_str_radix(trimmed, 10).ok()
+    }
+}
+
+/// Solidity checksums address literals (EIP-55), so every generated literal
+/// must use the checksummed spelling or `forge` rejects the file at compile time.
+fn addr_literal(address: Address) -> String {
+    let lower = hex::encode(address.as_slice());
+    let hash = hex::encode(rustyfuzz_evm::keccak256(lower.as_bytes()).0);
+    let mut checksummed = String::with_capacity(42);
+    checksummed.push_str("0x");
+    for (index, character) in lower.chars().enumerate() {
+        if character.is_ascii_alphabetic()
+            && matches!(hash.as_bytes()[index], b'8'..=b'9' | b'a'..=b'f')
+        {
+            checksummed.push(character.to_ascii_uppercase());
+        } else {
+            checksummed.push(character);
+        }
+    }
+    checksummed
 }
 
 fn safe_bug_class(value: &str) -> String {
@@ -119,7 +362,6 @@ fn safe_bug_class(value: &str) -> String {
     if [
         "privatekey",
         "secret",
-        "token",
         "password",
         "apikey",
         "bearer",
@@ -176,7 +418,7 @@ fn sanitize(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::satori::types::{AttackStep, CandidateInvariant, ValidationStep};
+    use crate::satori::types::{CandidateInvariant, ValidationStep};
 
     fn malicious_hypothesis() -> VulnerabilityHypothesis {
         VulnerabilityHypothesis {
@@ -188,13 +430,7 @@ mod tests {
             affected_functions: vec!["withdraw()".to_string()],
             evidence_from_context: vec!["public withdraw".to_string()],
             required_conditions: Vec::new(),
-            attack_sequence: vec![AttackStep {
-                actor: "attacker".to_string(),
-                action: "withdraw".to_string(),
-                target: Some("Vault".to_string()),
-                calldata_hint: Some("0xdeadbeef".to_string()),
-                value_hint: Some("1".to_string()),
-            }],
+            attack_sequence: Vec::new(),
             false_positive_checks: Vec::new(),
             validation_plan: vec![ValidationStep {
                 tool: "foundry".to_string(),
@@ -212,26 +448,78 @@ mod tests {
         }
     }
 
+    fn bound_job() -> RustyFuzzJobSpec {
+        RustyFuzzJobSpec {
+            job_id: "job-malicious".to_string(),
+            hypothesis_id: "malicious".to_string(),
+            job_type: "sequence_fuzz".to_string(),
+            target_contract: Some("0x00000000000000000000000000000000000000aa".to_string()),
+            bug_class: "access_control".to_string(),
+            actors: vec!["0x00000000000000000000000000000000000000bb".to_string()],
+            preconditions: Vec::new(),
+            sequence_template: vec![AttackStep {
+                actor: "0x00000000000000000000000000000000000000bb".to_string(),
+                action: "withdraw".to_string(),
+                target: Some("0x00000000000000000000000000000000000000aa".to_string()),
+                calldata_hint: Some(
+                    "0x2e1a7d4d0000000000000000000000000000000000000000000000000000000000000001"
+                        .to_string(),
+                ),
+                value_hint: Some("0".to_string()),
+            }],
+            mutation_focus: Vec::new(),
+            invariants: Vec::new(),
+            objective: "maximize profit".to_string(),
+            success_condition: "balance decreases".to_string(),
+            max_depth: 1,
+            max_execs: 256,
+            duration_secs: 60,
+            fork_rpc_url: None,
+            fork_block: None,
+            abi_hints: Vec::new(),
+        }
+    }
+
     #[test]
     fn malicious_model_text_remains_data_only() -> SatoriResult<()> {
-        let content = render_poc(&malicious_hypothesis(), None)?;
-        assert!(content.contains("contract SatoriPoC is Test"));
-        assert!(content.contains("hypothesisData = \""));
-        assert!(!content
+        let rendered = render_poc(&malicious_hypothesis(), None)?;
+        assert!(rendered.content.contains("contract SatoriPoC is Test"));
+        assert!(rendered.content.contains("HYPOTHESIS_DATA = \""));
+        assert!(!rendered
+            .content
             .lines()
             .any(|line| line.trim_start().starts_with("contract Injected")));
-        assert!(!content.contains("import \";"));
-        assert!(!content.contains("assertTrue(false"));
+        assert!(!rendered.content.contains("import \";"));
+        assert!(!rendered.executable_assertion);
         Ok(())
     }
 
     #[test]
-    fn fixed_template_has_no_model_derived_type_or_identifier() -> SatoriResult<()> {
-        let content = render_poc(&malicious_hypothesis(), None)?;
-        assert!(content.contains("address internal targetAddress;"));
-        assert!(content.contains("address internal actorAddress;"));
-        assert!(!content.contains("malicious Vault"));
-        assert!(!content.contains("address attacker"));
+    fn unbound_template_does_not_claim_or_contain_an_exploit_assertion() -> SatoriResult<()> {
+        let rendered = render_poc(&malicious_hypothesis(), None)?;
+        assert!(rendered.content.contains("test_satori_hypothesis_unbound"));
+        assert!(!rendered.content.contains(EXPLOIT_ASSERTION_MARKER));
+        assert!(!rendered.executable_assertion);
+        Ok(())
+    }
+
+    #[test]
+    fn bound_sequence_generates_calls_and_an_executable_assertion() -> SatoriResult<()> {
+        let job = bound_job();
+        let rendered = render_poc(&malicious_hypothesis(), Some(&job))?;
+        assert!(rendered.executable_assertion);
+        assert_eq!(rendered.resolved_steps, 1);
+        assert!(rendered
+            .content
+            .contains("vm.prank(address(0x00000000000000000000000000000000000000bb))"));
+        assert!(rendered
+            .content
+            .contains("address(0x00000000000000000000000000000000000000AA).call"));
+        assert!(rendered.content.contains(
+            "hex\"2e1a7d4d0000000000000000000000000000000000000000000000000000000000000001\""
+        ));
+        assert!(rendered.content.contains(EXPLOIT_ASSERTION_MARKER));
+        assert!(rendered.content.contains("assertLe("));
         Ok(())
     }
 
@@ -240,7 +528,8 @@ mod tests {
         let mut hypothesis = malicious_hypothesis();
         hypothesis.bug_class = "api_key=secret-value".to_string();
         hypothesis.rustyfuzz_objective = "private key exfiltration".to_string();
-        let content = render_poc(&hypothesis, None)?;
+        let rendered = render_poc(&hypothesis, None)?;
+        let content = rendered.content;
         assert!(content.contains("hypothesis-"));
         assert!(content.contains("bug_class"));
         assert!(content.contains("redacted"));
@@ -250,7 +539,7 @@ mod tests {
         assert!(!content.contains("withdraw()"));
         let encoded = content
             .lines()
-            .find_map(|line| line.strip_prefix("        hypothesisData = \""))
+            .find_map(|line| line.strip_prefix("    string internal constant HYPOTHESIS_DATA = \""))
             .and_then(|line| line.strip_suffix("\";"))
             .expect("PoC summary assignment");
         let encoded: String = serde_json::from_str(&format!("\"{encoded}\""))?;
@@ -298,13 +587,14 @@ mod tests {
         assert!(first.path.extension().is_some());
         assert!(first.path.starts_with("foundry_poc"));
         assert!(run_dir.join(&first.path).is_file());
+        assert!(!first.executable_assertion);
         assert!(first
             .path
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| !name.is_empty()));
         let _ = std::fs::remove_dir_all(&run_dir);
-        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

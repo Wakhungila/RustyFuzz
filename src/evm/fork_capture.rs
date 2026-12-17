@@ -604,14 +604,14 @@ mod tests {
         // An offline ForkDb answers every slot with zero, which is exactly the "not a
         // proxy" case. The distinction that matters is None vs Some(0x0): a zero address
         // treated as an implementation would capture nothing while looking successful.
-        let fork = ForkDb::new_offline("0x1");
+        let fork = ForkDb::empty();
         let address = Address::repeat_byte(0x11);
         assert_eq!(follow_implementation(&fork, address).unwrap(), None);
     }
 
     #[test]
     fn a_proxy_pointer_is_read_from_the_low_twenty_bytes() {
-        let fork = ForkDb::new_offline("0x1");
+        let fork = ForkDb::empty();
         let proxy = Address::repeat_byte(0x22);
         let implementation = Address::repeat_byte(0x33);
         // Left-padded, as every real proxy stores it.
@@ -632,7 +632,7 @@ mod tests {
     fn a_dirty_high_half_is_refused_instead_of_truncated() {
         // A pointer with junk above the address is not an address. Truncating would invent
         // an implementation at a plausible-looking address.
-        let fork = ForkDb::new_offline("0x1");
+        let fork = ForkDb::empty();
         let proxy = Address::repeat_byte(0x22);
         let mut word = [0u8; 32];
         word[0] = 0x01; // junk in the high bytes
@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn expansion_adds_the_implementation_and_records_the_pair() {
-        let fork = ForkDb::new_offline("0x1");
+        let fork = ForkDb::empty();
         let proxy = Address::repeat_byte(0x22);
         let implementation = Address::repeat_byte(0x33);
         let mut word = [0u8; 32];
@@ -668,7 +668,7 @@ mod tests {
     fn a_capture_must_record_the_block_it_claims() {
         // The offline path rejects a provenance block that differs from the pin. A capture
         // that recorded a different number would be silently unusable, so it fails here.
-        let fork = ForkDb::new_offline("0x1");
+        let fork = ForkDb::empty();
         let address = Address::repeat_byte(0x11);
         let result = capture(&fork, 1, 999, &[address], &[]);
         let error = format!("{:#}", result.unwrap_err());

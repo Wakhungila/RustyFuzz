@@ -30,6 +30,25 @@ pub fn render_markdown(report: &SatoriReport) -> String {
             md_code(&function.file.display().to_string())
         ));
     }
+    out.push_str("\n## External Analyzer Findings\n\n");
+    if report.external_findings.is_empty() {
+        out.push_str("No Slither or Aderyn findings were parsed.\n");
+    }
+    for finding in &report.external_findings {
+        out.push_str(&format!(
+            "- tool={} rule={} severity={} contract={} function={} file={} line={}\n",
+            md_code(&finding.tool),
+            md_code(&finding.rule),
+            md_code(&finding.severity),
+            md_code(finding.contract.as_deref().unwrap_or("unknown")),
+            md_code(finding.function.as_deref().unwrap_or("unknown")),
+            md_code(finding.file.as_deref().unwrap_or("unknown")),
+            finding
+                .line
+                .map(|line| line.to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
+        ));
+    }
     out.push_str("\n## Hypotheses Generated\n\n");
     for hypothesis in &report.hypotheses {
         out.push_str(&format!(
@@ -159,6 +178,7 @@ mod tests {
             jobs: Vec::new(),
             foundry_pocs: Vec::new(),
             validation_verdicts: Vec::new(),
+            external_findings: Vec::new(),
             budget: BudgetReport::default(),
             next_steps: vec!["bind targets".to_string()],
         };

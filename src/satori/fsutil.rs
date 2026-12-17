@@ -644,48 +644,39 @@ pub(crate) fn redact_external_line(line: &str) -> String {
         )
 }
 
-const SENSITIVE_KEY_WORDS: &[&str] = &[
-    "apikey",
-    "accesskey",
-    "authorization",
-    "bearer",
+/// Exact words that almost always name a secret value in source or config.
+///
+/// Do not add generic Solidity identifiers here. Words such as `token`, `seed`,
+/// `private`, `signing`, or `key` alone are common contract variable names and
+/// must stay visible to the audit model.
+const SENSITIVE_EXACT_WORDS: &[&str] = &[
     "credential",
+    "credentials",
+    "keystore",
     "mnemonic",
     "passphrase",
     "passwd",
     "password",
-    "private",
-    "privatekey",
-    "refresh",
     "secret",
-    "seed",
-    "signing",
-    "signingkey",
-    "token",
 ];
 
-const SENSITIVE_KEY_PREFIXES: &[&str] = &[
-    "access",
-    "api",
-    "client",
-    "encryption",
-    "private",
-    "refresh",
-    "signing",
-];
-
+/// High-confidence compound names such as `apiToken`, `access_key`, or
+/// `seedPhrase`. Normalized by removing separators and lowercasing.
 const SENSITIVE_COMPOUND_KEYS: &[&str] = &[
-    "apitoken",
-    "passwordhash",
-    "secretvalue",
-    "accesskey",
-    "privatekey",
-    "signingkey",
-    "encryptionkey",
-    "clientsecret",
     "accesstoken",
+    "accesskey",
+    "apikey",
+    "apitoken",
+    "authtoken",
+    "bearertoken",
+    "clientsecret",
+    "encryptionkey",
+    "passwordhash",
+    "privatekey",
     "refreshtoken",
+    "secretvalue",
     "seedphrase",
+    "signingkey",
 ];
 
 /// Redacts source text while preserving ordinary prose and surrounding source structure.
@@ -742,17 +733,10 @@ fn redact_json_value(value: Value) -> Value {
 fn is_sensitive_key_name(name: &str) -> bool {
     let words = split_key_words(name);
     let normalized = words.concat();
-    words
-        .iter()
-        .any(|word| SENSITIVE_KEY_WORDS.contains(&word.as_str()))
-        || SENSITIVE_COMPOUND_KEYS.contains(&normalized.as_str())
-        || words.last().is_some_and(|word| {
-            word == "key"
-                && words
-                    .iter()
-                    .any(|word| SENSITIVE_KEY_PREFIXES.contains(&word.as_str()))
-        })
-        || words.as_slice() == ["key"]
+    SENSITIVE_COMPOUND_KEYS.contains(&normalized.as_str())
+        || words
+            .iter()
+            .any(|word| SENSITIVE_EXACT_WORDS.contains(&word.as_str()))
 }
 
 fn split_key_words(name: &str) -> Vec<String> {
@@ -1409,7 +1393,7 @@ mod tests {
     #[test]
     fn source_redaction_covers_json_keys_camel_case_and_structured_assignments() {
         let source = r#"The seed phrase is ordinary prose and the key is discussed below.
-{"privateKey":"json-private","signingKey":"json-signing","encryptionKey":["json-encryption"],"seedPhrase":"json-seed-phrase","mnemonic":"json-mnemonic","seed":"json-seed"}
+{"privateKey":"json-private","signingKey":"json-signing","encryptionKey":["json-encryption"],"seedPhrase":"json-seed-phrase","mnemonic":"json-mnemonic","seed":"json-seed","token":"json-token"}
 string signingKey = "camel-signing";
 string encryptionKey = 'camel-encryption';
 seed_phrase = ["camel", "seed-phrase"];
@@ -1424,12 +1408,10 @@ escaped = "{\"privateKey\":\"escaped-secret\"}";
             "json-encryption",
             "json-seed-phrase",
             "json-mnemonic",
-            "json-seed",
             "camel-signing",
             "camel-encryption",
             "camel-seed-phrase",
             "camel-mnemonic",
-            "123456789",
             "escaped-secret",
         ] {
             assert!(
@@ -1437,11 +1419,53 @@ escaped = "{\"privateKey\":\"escaped-secret\"}";
                 "{secret} remained in redacted source"
             );
         }
+        assert!(redacted.contains("seed"));
+        assert!(redacted.contains("json-seed"));
+        assert!(redacted.contains("json-token"));
+        assert!(redacted.contains("123456789"));
         assert!(redacted.contains("privateKey"));
         assert!(redacted.contains("signingKey"));
         assert!(redacted.contains("encryptionKey"));
         assert!(redacted.contains("seedPhrase"));
         assert!(redacted.contains("ordinary prose"));
+    }
+
+    #[test]
+    fn source_redaction_preserves_solidity_token_and_seed_identifiers() {
+        let source = r#"contract Vault {
+    IERC20 public token = IERC20(0x1111111111111111111111111111111111111111);
+    uint256 public seed = 42;
+    uint256 private seedCounter;
+    function deposit(uint256 assets) external {
+        token.transferFrom(msg.sender, address(this), assets);
+        seed = seed + assets;
+        seedCounter = seed;
+    }
+}
+"#;
+        let redacted = redact_source_text(source);
+        assert_eq!(redacted, source);
+    }
+
+    #[test]
+    fn source_redaction_still_removes_high_confidence_credentials() {
+        let source = r#"string privateKey = "real-private-key-value";
+string apiToken = "real-api-token-value";
+string mnemonic = "real mnemonic phrase";
+string password = "real-password-value";
+"#;
+        let redacted = redact_source_text(source);
+        for secret in [
+            "real-private-key-value",
+            "real-api-token-value",
+            "real mnemonic phrase",
+            "real-password-value",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} remained");
+        }
+        for key in ["privateKey", "apiToken", "mnemonic", "password"] {
+            assert!(redacted.contains(key), "{key} was removed");
+        }
     }
 
     #[test]
@@ -1567,11 +1591,11 @@ An apitoken, clientsecret, passwordhash, and seedphrase are discussed in ordinar
             .ok()
             .and_then(|value| value.trim().parse::<u32>().ok());
         if let Some(pid) = pid {
-            for _ in 0..30 {
-                if !Path::new(&format!("/proc/{pid}")).exists() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while Path::new(&format!("/proc/{pid}")).exists()
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(20));
             }
             assert!(!Path::new(&format!("/proc/{pid}")).exists());
         }
