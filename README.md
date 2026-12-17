@@ -265,7 +265,7 @@ timeout -k 60s 10m cargo run --release -- fuzz \
 
 `--allow-synthetic-fallback` is intentionally separate and should be reserved for local smoke tests and benchmarks. RPC errors are reported with the RPC host only; credentials, paths, and query strings are not logged.
 
-Seed bundle handling is explicit. If a configured bundle is missing or empty, default behavior is to continue as `synthetic-seed-start`; add `--require-seed-bundle` to abort instead:
+Seed bundle handling is explicit. When `mainnet_seed_bundle` is set, the bundle must exist under `corpus/mainnet_seeds/<bundle-id>/` to load historical seeds. If a configured bundle is missing, empty, or invalid, default behavior is to continue as `synthetic-seed-start`; add `--require-seed-bundle` to fail with a clear error instead:
 
 ```bash
 cargo run --release -- fuzz \
@@ -559,9 +559,11 @@ cargo build --release --bin rusty-fuzz --bin benchmark
 chain = "evm"
 rpc_url = "https://your-archive-rpc"
 fork_block = 22000000
+timeout_secs = 3600
 target_contract = "0xYourTargetContract"
 corpus_dir = "corpus"
 report_dir = "reports"
+llm_enabled = false
 foundry_project = "."
 mainnet_seed_bundle = "live-target-001"
 target_abi = "abi/Target.json"
@@ -575,7 +577,9 @@ enable_protocol_invariants = true
 enable_exploit_templates = true
 ```
 
-`config.toml` is read by replay, promotion, setup, validation, and fuzz commands. Keep RPC credentials out of committed files.
+`timeout_secs` and `llm_enabled` are required config fields. `config.toml` is read by replay, promotion, setup, validation, and fuzz commands. Keep RPC credentials out of committed files.
+
+`mainnet_seed_bundle` is optional. If it is set, the bundle must exist under `corpus/mainnet_seeds/<bundle-id>/` to load historical seeds. If the bundle is missing or empty, startup continues as `synthetic-seed-start` unless `--require-seed-bundle` is set; with `--require-seed-bundle`, startup fails with a clear error.
 
 **4. Optional but recommended: add ABI knowledge**
 
@@ -672,6 +676,8 @@ target/release/rusty-fuzz fuzz \
 ```
 
 Expected result: startup logs show bytecode analysis, seed startup mode, shared coverage size, and a campaign summary under `reports/$CAMPAIGN_ID-smoke/`. If RPC bytecode or storage fetch fails, the command should fail instead of silently fuzzing synthetic state.
+
+For a local proof, run `scripts/smoke-live-target.sh`. It starts a local Anvil chain, deploys a small test contract, writes the ABI and `config.toml`, runs one execution, and checks `campaign_summary.json`. It needs `anvil`, `forge`, `cast`, `python3`, and a built `target/release/rusty-fuzz` binary.
 
 **8. Run the live campaign**
 

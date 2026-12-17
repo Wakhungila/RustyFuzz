@@ -428,23 +428,39 @@ pub async fn run_prove_live(config: &Config, options: ProveLiveOptions) -> anyho
         None
     } else if let Some(bundle_id) = config.mainnet_seed_bundle.as_deref() {
         let source_corpus = PersistentCorpus::new(&config.corpus_dir)?;
-        let bundle = source_corpus.load_mainnet_seed_bundle(bundle_id)?;
-        anyhow::ensure!(
-            bundle.target == target,
-            "configured seed bundle target does not match requested target"
-        );
-        anyhow::ensure!(
-            bundle.fork_block == fork_block,
-            "configured seed bundle fork block does not match requested fork block"
-        );
-        let campaign_corpus = PersistentCorpus::new(&campaign_corpus_dir)?;
-        campaign_corpus.persist_mainnet_seed_bundle(bundle_id, &bundle)?;
-        println!(
-            "\x1b[36m[seed]\x1b[0m loaded persisted bundle `{}`: {} seeds",
+        match rusty_fuzz::engine::fuzz_engine::load_configured_seed_bundle_for_startup(
+            &source_corpus,
             bundle_id,
-            bundle.seeds.len()
-        );
-        Some(bundle_id.to_string())
+            Some(target),
+            config.require_seed_bundle,
+            false,
+        )? {
+            Some(bundle) => {
+                anyhow::ensure!(
+                    bundle.target == target,
+                    "configured seed bundle target does not match requested target"
+                );
+                anyhow::ensure!(
+                    bundle.fork_block == fork_block,
+                    "configured seed bundle fork block does not match requested fork block"
+                );
+                let campaign_corpus = PersistentCorpus::new(&campaign_corpus_dir)?;
+                campaign_corpus.persist_mainnet_seed_bundle(bundle_id, &bundle)?;
+                println!(
+                    "\x1b[36m[seed]\x1b[0m loaded persisted bundle `{}`: {} seeds",
+                    bundle_id,
+                    bundle.seeds.len()
+                );
+                Some(bundle_id.to_string())
+            }
+            None => {
+                println!(
+                    "\x1b[33m[seed]\x1b[0m configured bundle `{}` is unavailable; continuing without it",
+                    bundle_id
+                );
+                None
+            }
+        }
     } else {
         let bundle_id = format!("{campaign_id}-seeds");
         let fork_db = ForkDb::new(rpc_url.clone(), fork_block);
