@@ -5699,6 +5699,23 @@ fn promote_outbox(
             return;
         }
     }
+    // Rank artifacts by economic impact (estimated profit) so the most
+    // economically significant findings are promoted first when a promotion
+    // limit is in effect.
+    let mut artifacts: Vec<_> = artifacts.into_iter().collect();
+    artifacts.sort_by(|left, right| {
+        let left_profit = left
+            .proof
+            .as_ref()
+            .map(|proof| proof.economic_delta.estimated_profit)
+            .unwrap_or_default();
+        let right_profit = right
+            .proof
+            .as_ref()
+            .map(|proof| proof.economic_delta.estimated_profit)
+            .unwrap_or_default();
+        right_profit.cmp(&left_profit)
+    });
     for artifact in artifacts {
         if artifact.findings.is_empty() {
             continue;

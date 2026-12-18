@@ -1,6 +1,7 @@
 use crate::common::fs_security::validate_job_bounds;
 use crate::common::types::SingletonTx;
 use crate::config::HardenedDefiConfig;
+use crate::engine::economic_delta::EconomicDeltaReport;
 use crate::engine::fuzz_engine;
 use crate::engine::promotion::{
     FindingLifecycleStage, FindingPromotionRecord, PromotionCampaignSummary, PromotionConfig,
@@ -12,7 +13,9 @@ use crate::satori::error::SatoriResult;
 use crate::satori::fsutil::{
     canonical_run_dir_path, read_dir_under, read_json_in_run, validate_identifier,
 };
-use crate::satori::types::{ProofStatus, RustyFuzzJobSpec, ValidationStatus, ValidationVerdict};
+use crate::satori::types::{
+    EconomicImpact, ProofStatus, RustyFuzzJobSpec, ValidationStatus, ValidationVerdict,
+};
 use revm::primitives::{Address, U256};
 use rustyfuzz_evm::fork_db::ForkDbCacheSnapshot;
 use rustyfuzz_evm::rpc_url::validate_rpc_url_for_process;
@@ -273,6 +276,38 @@ fn required_seed_replay_verified(run_dir: &Path, marker_path: &Path, sequence_ha
             == Some(sequence_hash)
 }
 
+fn economic_impact_from_delta(delta: &EconomicDeltaReport) -> Option<EconomicImpact> {
+    if delta.estimated_profit.is_zero()
+        && delta.token_deltas.is_empty()
+        && delta.semantic_deltas.is_empty()
+        && !delta.suspicious_value_extraction
+        && !delta.accounting_anomaly
+    {
+        return None;
+    }
+    let impact_type = if delta.suspicious_value_extraction {
+        "value_extraction"
+    } else if delta.accounting_anomaly {
+        "accounting_anomaly"
+    } else if delta.price_impact_pressure {
+        "price_impact"
+    } else {
+        "economic_delta"
+    };
+    Some(EconomicImpact {
+        impact_type: impact_type.to_string(),
+        attacker_delta: Some(delta.attacker_native_delta.to_string()),
+        victim_delta: Some(delta.victim_native_delta.to_string()),
+        protocol_delta: Some(format!("estimated_profit={}", delta.estimated_profit)),
+        evidence: delta
+            .token_deltas
+            .iter()
+            .map(|d| format!("token={} owner={} delta={}", d.token, d.owner, d.delta))
+            .chain(delta.semantic_deltas.iter().map(|d| d.reason.clone()))
+            .collect(),
+    })
+}
+
 pub async fn execute_bounded_job(
     job: &RustyFuzzJobSpec,
     run_dir: &Path,
@@ -506,7 +541,10 @@ pub async fn execute_bounded_job(
         proof_status,
         reason,
         artifacts: vec![replay_marker_path, summary_path],
-        economic_impact: None,
+        economic_impact: matching_records
+            .iter()
+            .find(|record| record.lifecycle_stage == FindingLifecycleStage::Confirmed)
+            .and_then(|record| economic_impact_from_delta(&record.economic_delta)),
         confidence_after_validation: confidence,
     })
 }
@@ -944,6 +982,7 @@ mod tests {
             caveats: vec![],
             artifact_paths: Default::default(),
             confirmation: None,
+            economic_delta: Default::default(),
         };
         assert!(finding_matches_job(
             &job,
@@ -1033,6 +1072,7 @@ mod tests {
             caveats: vec![],
             artifact_paths,
             confirmation: None,
+            economic_delta: Default::default(),
         };
         verify_record_evidence(&record, &root).unwrap();
         std::fs::write(root.join("poc"), b"tampered").unwrap();
