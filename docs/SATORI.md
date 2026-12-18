@@ -306,4 +306,25 @@ Use the generated `satori/runs/<run_id>/jobs/*.rustyfuzz.json` as a machine-read
    artifact but exits 255, asserting the tool run is still reported
    successful. Like (f) and (h), this had no coverage before, since the
    `FakeSlither` test double always exited 0 until this test gave it a
-   way not to.
+   way not to. (j) A third analyzer, Aderyn (`src/satori/analysis/aderyn.rs`),
+   was wired into `src/satori/analysis/mod.rs` under the same
+   `RUSTYFUZZ_ALLOW_EXTERNAL_ANALYZERS` opt-in as forge/slither, which broke
+   this gate again: `scripts/validate_satori_external_analyzers.py` treated
+   every entry in `tool_runs` as hard-gated, so Aderyn's `available: false`
+   in CI (nothing provisions it there) failed the job. Installing it was not
+   an available fix: Cyfrin has retired Aderyn with no supported install
+   path at all, confirmed directly rather than assumed -- every version ever
+   published to crates.io is yanked, the `@cyfrin/aderyn` npm package returns
+   404 (unpublished, not merely deprecated), and GitHub release binaries have
+   been withdrawn (the repo's own README states "Aderyn is retired and no
+   longer maintained. There are no supported installation or upgrade
+   paths."). Building it from source in CI was rejected too: vendoring an
+   abandoned security analyzer indefinitely, with no upstream fixes or
+   detector updates ever again, is a supply-chain liability this project
+   shouldn't take on just to keep one CI job green. Fixed in the gate script
+   instead: only `forge` and `slither` (`HARD_GATED_TOOLS`) are hard-gated;
+   any other tool_run is logged informationally (available/success/stderr)
+   but never fails the gate. Aderyn's own integration in `mod.rs` is
+   untouched -- it still runs and reports results for any operator who has a
+   working local install, same as before -- only the CI gate's requirement
+   changed.
