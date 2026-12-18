@@ -166,6 +166,17 @@ pub struct FindingPromotionRecord {
     /// became the single confirmation authority.
     #[serde(default)]
     pub confirmation: Option<FindingConfirmation>,
+    /// Quantitative economic impact of the exploit candidate that produced
+    /// this finding (attacker/victim balance deltas, flashloan/price-impact
+    /// signals, estimated profit), carried over verbatim from the
+    /// campaign-time `ProofCarryingFinding` computed by
+    /// `EconomicDeltaEngine::from_execution`. `None` when no exploit
+    /// candidate existed at campaign time (so no execution trace was ever
+    /// available to derive it from) or in records written before this field
+    /// existed -- not an indication the finding has no economic impact, only
+    /// that none was computed.
+    #[serde(default)]
+    pub economic_delta: Option<EconomicDeltaReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -990,6 +1001,8 @@ pub fn promote_finding_artifact(
         caveats,
         artifact_paths,
         confirmation: Some(confirmation),
+        economic_delta: (gate_proof.economic_delta != EconomicDeltaReport::default())
+            .then(|| gate_proof.economic_delta.clone()),
     };
 
     let finding_json = finding_dir.join("finding.json");
@@ -2001,6 +2014,7 @@ mod tests {
             caveats: Vec::new(),
             artifact_paths: BTreeMap::new(),
             confirmation: None,
+            economic_delta: None,
         };
         let mut rejected = confirmed.clone();
         rejected.finding_id = "rejected".to_string();
@@ -2081,6 +2095,7 @@ mod tests {
             caveats: Vec::new(),
             artifact_paths: BTreeMap::new(),
             confirmation: None,
+            economic_delta: None,
         };
         let input = EvmInput {
             txs: Vec::new(),

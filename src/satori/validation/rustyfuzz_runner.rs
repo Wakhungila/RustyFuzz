@@ -944,6 +944,7 @@ mod tests {
             caveats: vec![],
             artifact_paths: Default::default(),
             confirmation: None,
+            economic_delta: None,
         };
         assert!(finding_matches_job(
             &job,
@@ -1033,6 +1034,7 @@ mod tests {
             caveats: vec![],
             artifact_paths,
             confirmation: None,
+            economic_delta: None,
         };
         verify_record_evidence(&record, &root).unwrap();
         std::fs::write(root.join("poc"), b"tampered").unwrap();
