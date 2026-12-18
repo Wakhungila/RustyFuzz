@@ -1075,6 +1075,23 @@ impl PersistentCorpus {
         id: Option<&str>,
         campaign_target: Address,
     ) -> SeedBundleStatus {
+        self.inspect_mainnet_seed_bundle_inner(id, Some(campaign_target))
+    }
+
+    /// Inspect a seed bundle without a known campaign target.
+    ///
+    /// Used during CLI startup staging before the effective target is resolved.
+    /// A bundle that can be read without a target is treated as loaded so the
+    /// campaign can validate the target later.
+    pub fn inspect_mainnet_seed_bundle_without_target(&self, id: Option<&str>) -> SeedBundleStatus {
+        self.inspect_mainnet_seed_bundle_inner(id, None)
+    }
+
+    fn inspect_mainnet_seed_bundle_inner(
+        &self,
+        id: Option<&str>,
+        campaign_target: Option<Address>,
+    ) -> SeedBundleStatus {
         let Some(id) = id else {
             return SeedBundleStatus::Disabled;
         };
@@ -1102,13 +1119,15 @@ impl PersistentCorpus {
             };
         };
         match self.load_mainnet_seed_bundle(id) {
-            Ok(bundle) if bundle.target != campaign_target => SeedBundleStatus::TargetMismatch {
-                bundle_id: id.to_string(),
-                path,
-                bundle_target: bundle.target,
-                campaign_target,
-                seed_count: bundle.seeds.len(),
-            },
+            Ok(bundle) if campaign_target.is_some_and(|target| bundle.target != target) => {
+                SeedBundleStatus::TargetMismatch {
+                    bundle_id: id.to_string(),
+                    path,
+                    bundle_target: bundle.target,
+                    campaign_target: campaign_target.expect("checked above"),
+                    seed_count: bundle.seeds.len(),
+                }
+            }
             Ok(bundle) if bundle.seeds.is_empty() => SeedBundleStatus::Empty {
                 bundle_id: id.to_string(),
                 path,

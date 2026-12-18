@@ -4930,7 +4930,31 @@ fn discover_target_bytecode_analysis(
     Some(analyze_bytecode(code.original_byte_slice()))
 }
 
-fn log_seed_bundle_status(
+/// Inspect and log a configured mainnet seed bundle during startup.
+///
+/// Returns the bundle only when it is loaded, valid for the target, and not
+/// empty. Missing, empty, mismatched, or invalid bundles log a warning and
+/// return `Ok(None)` so startup can continue. When `required` is true, each
+/// non-loaded status returns a clear error instead.
+pub fn load_configured_seed_bundle_for_startup(
+    corpus: &PersistentCorpus,
+    bundle_id: &str,
+    campaign_target: Option<Address>,
+    required: bool,
+    allow_synthetic_fallback: bool,
+) -> anyhow::Result<Option<MainnetSeedBundle>> {
+    let status = match campaign_target {
+        Some(target) => corpus.inspect_mainnet_seed_bundle(Some(bundle_id), target),
+        None => corpus.inspect_mainnet_seed_bundle_without_target(Some(bundle_id)),
+    };
+    log_seed_bundle_status(&status, required, allow_synthetic_fallback)?;
+    match status {
+        SeedBundleStatus::Loaded { .. } => Ok(Some(corpus.load_mainnet_seed_bundle(bundle_id)?)),
+        _ => Ok(None),
+    }
+}
+
+pub fn log_seed_bundle_status(
     status: &SeedBundleStatus,
     required: bool,
     allow_synthetic_fallback: bool,
@@ -5675,6 +5699,23 @@ fn promote_outbox(
             return;
         }
     }
+    // Rank artifacts by economic impact (estimated profit) so the most
+    // economically significant findings are promoted first when a promotion
+    // limit is in effect.
+    let mut artifacts: Vec<_> = artifacts.into_iter().collect();
+    artifacts.sort_by(|left, right| {
+        let left_profit = left
+            .proof
+            .as_ref()
+            .map(|proof| proof.economic_delta.estimated_profit)
+            .unwrap_or_default();
+        let right_profit = right
+            .proof
+            .as_ref()
+            .map(|proof| proof.economic_delta.estimated_profit)
+            .unwrap_or_default();
+        right_profit.cmp(&left_profit)
+    });
     for artifact in artifacts {
         if artifact.findings.is_empty() {
             continue;
@@ -7742,6 +7783,83 @@ mod tests {
         assert!(log_seed_bundle_status(&status, false, true).is_ok());
         assert!(log_seed_bundle_status(&status, false, false).is_ok());
         assert!(log_seed_bundle_status(&status, true, false).is_err());
+    }
+
+    #[test]
+    fn configured_seed_bundle_startup_continues_or_fails_by_requirement() {
+        let temp = std::env::temp_dir().join(format!(
+            "rustyfuzz-seed-startup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let corpus = PersistentCorpus::new(&temp).expect("corpus");
+        let target = Address::repeat_byte(0xaa);
+
+        assert!(load_configured_seed_bundle_for_startup(
+            &corpus,
+            "missing",
+            Some(target),
+            false,
+            true
+        )
+        .expect("missing bundle is optional by default")
+        .is_none());
+        let error =
+            load_configured_seed_bundle_for_startup(&corpus, "missing", Some(target), true, true)
+                .expect_err("required missing bundle must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("mainnet seed bundle `missing` missing"),
+            "{message}"
+        );
+        assert!(message.contains("require_seed_bundle=true"), "{message}");
+
+        let empty = MainnetSeedBundle {
+            fork_block: 100,
+            target,
+            seeds: Vec::new(),
+            discovered_accounts: Vec::new(),
+            fork_cache: ForkDb::empty().cache_snapshot(),
+            scan: None,
+        };
+        corpus
+            .persist_mainnet_seed_bundle("empty", &empty)
+            .expect("persist empty bundle");
+        assert!(load_configured_seed_bundle_for_startup(
+            &corpus,
+            "empty",
+            Some(target),
+            false,
+            true
+        )
+        .expect("empty bundle is optional by default")
+        .is_none());
+        let error =
+            load_configured_seed_bundle_for_startup(&corpus, "empty", Some(target), true, true)
+                .expect_err("required empty bundle must fail");
+        assert!(error.to_string().contains("is empty"), "{error}");
+
+        let broken_dir = temp.join("mainnet_seeds").join("broken");
+        fs::create_dir_all(&broken_dir).expect("broken bundle dir");
+        fs::write(broken_dir.join("manifest.json"), b"not-json").expect("broken manifest");
+        assert!(load_configured_seed_bundle_for_startup(
+            &corpus,
+            "broken",
+            Some(target),
+            false,
+            true
+        )
+        .expect("invalid bundle is optional by default")
+        .is_none());
+        let error =
+            load_configured_seed_bundle_for_startup(&corpus, "broken", Some(target), true, true)
+                .expect_err("required invalid bundle must fail");
+        assert!(error.to_string().contains("is invalid"), "{error}");
+
+        let _ = fs::remove_dir_all(temp);
     }
 
     #[test]

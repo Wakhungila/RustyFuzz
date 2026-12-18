@@ -321,11 +321,23 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 .as_ref()
                 .map(|id| format!("{}/{}", config.report_dir, id))
                 .unwrap_or_else(|| config.report_dir.clone());
+            let seed_bundle_required = config.require_seed_bundle || require_seed_bundle;
+            let synthetic_fallback_allowed = !no_synthetic_fallback
+                && (config.allow_synthetic_fallback || allow_synthetic_fallback);
             if let Some(bundle_id) = config.mainnet_seed_bundle.as_deref() {
                 let global_corpus = PersistentCorpus::new(&config.corpus_dir)?;
-                let campaign_corpus = PersistentCorpus::new(&campaign_corpus_dir)?;
-                let bundle = global_corpus.load_mainnet_seed_bundle(bundle_id)?;
-                campaign_corpus.persist_mainnet_seed_bundle(bundle_id, &bundle)?;
+                if let Some(bundle) =
+                    rusty_fuzz::engine::fuzz_engine::load_configured_seed_bundle_for_startup(
+                        &global_corpus,
+                        bundle_id,
+                        target_contract,
+                        seed_bundle_required,
+                        synthetic_fallback_allowed,
+                    )?
+                {
+                    let campaign_corpus = PersistentCorpus::new(&campaign_corpus_dir)?;
+                    campaign_corpus.persist_mainnet_seed_bundle(bundle_id, &bundle)?;
+                }
             }
             // Stage 4A: capture provenance before config values are moved into
             // the engine Config. Additive only; campaign behavior unchanged.
@@ -336,8 +348,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             let manifest_rpc = rustyfuzz_artifacts::sanitize_rpc_endpoint(&config.rpc_url);
             let manifest_rng_seed = hardened_defi_config.rng_seed;
             let manifest_deterministic = hardened_defi_config.deterministic;
-            let manifest_synthetic_fallback = !no_synthetic_fallback
-                && (config.allow_synthetic_fallback || allow_synthetic_fallback);
+            let manifest_synthetic_fallback = synthetic_fallback_allowed;
             let mut fuzz_config = rusty_fuzz::engine::fuzz_engine::Config {
                 rpc_url: config.rpc_url.clone(),
                 fork_block: config.fork_block.unwrap_or(0),
@@ -358,10 +369,9 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 foundry_bootstrap,
                 compact_fork_state,
                 cores,
-                require_seed_bundle: config.require_seed_bundle || require_seed_bundle,
+                require_seed_bundle: seed_bundle_required,
                 require_rpc_fork: config.require_rpc_fork || require_rpc_fork,
-                allow_synthetic_fallback: !no_synthetic_fallback
-                    && (config.allow_synthetic_fallback || allow_synthetic_fallback),
+                allow_synthetic_fallback: synthetic_fallback_allowed,
                 hardened_defi: hardened_defi_config,
                 target_invariant_manifest: config.target_invariant_manifest.clone(),
                 predicate_invariants: invariants.clone(),
@@ -415,10 +425,19 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 })?;
             if let Some(bundle_id) = config.mainnet_seed_bundle.as_deref() {
                 let source = PersistentCorpus::new(&campaign_corpus_dir)?;
-                let bundle = source.load_mainnet_seed_bundle(bundle_id)?;
-                let destination =
-                    PersistentCorpus::new(run_layout.inputs_dir().display().to_string())?;
-                destination.persist_mainnet_seed_bundle(bundle_id, &bundle)?;
+                if let Some(bundle) =
+                    rusty_fuzz::engine::fuzz_engine::load_configured_seed_bundle_for_startup(
+                        &source,
+                        bundle_id,
+                        fuzz_config.target_contract,
+                        seed_bundle_required,
+                        synthetic_fallback_allowed,
+                    )?
+                {
+                    let destination =
+                        PersistentCorpus::new(run_layout.inputs_dir().display().to_string())?;
+                    destination.persist_mainnet_seed_bundle(bundle_id, &bundle)?;
+                }
             }
             fuzz_config.corpus_dir = run_layout.inputs_dir().display().to_string();
             fuzz_config.report_dir = run_layout.reports_dir().display().to_string();
@@ -1093,8 +1112,17 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                     seed_bundle.as_ref().or(config.mainnet_seed_bundle.as_ref())
                 {
                     let global_corpus = PersistentCorpus::new(&config.corpus_dir)?;
-                    let bundle = global_corpus.load_mainnet_seed_bundle(bundle_id)?;
-                    job_corpus.persist_mainnet_seed_bundle(bundle_id, &bundle)?;
+                    if let Some(bundle) =
+                        rusty_fuzz::engine::fuzz_engine::load_configured_seed_bundle_for_startup(
+                            &global_corpus,
+                            bundle_id,
+                            target_contract,
+                            config.require_seed_bundle || require_seed_bundle,
+                            false,
+                        )?
+                    {
+                        job_corpus.persist_mainnet_seed_bundle(bundle_id, &bundle)?;
+                    }
                 }
                 std::fs::create_dir_all(&job_report_dir)?;
 

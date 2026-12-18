@@ -166,6 +166,11 @@ pub struct FindingPromotionRecord {
     /// became the single confirmation authority.
     #[serde(default)]
     pub confirmation: Option<FindingConfirmation>,
+    /// Economic delta captured during replay, used for impact ranking and
+    /// Satori reporting. Defaults to empty when replay economic views were
+    /// unavailable.
+    #[serde(default)]
+    pub economic_delta: EconomicDeltaReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -554,6 +559,7 @@ pub fn promote_finding_artifact(
     let mut evidence_hash = None;
     let mut evidence_hashes = None;
     let mut minimized_input = input.clone();
+    let mut replay_economic_delta: Option<EconomicDeltaReport> = None;
     let mut minimized_replay_execution = None;
     let mut minimized_replay_hash = None;
     let mut generated_poc_hash = None;
@@ -571,7 +577,10 @@ pub fn promote_finding_artifact(
                 &input,
                 request.artifact.target,
             ) {
-                Ok(result) => result.after.token_balances,
+                Ok(result) => {
+                    replay_economic_delta = Some(result.delta);
+                    result.after.token_balances
+                }
                 Err(error) => {
                     // Fail-open on the *evidence* only, loudly: the finding
                     // validity is untouched, but the published replay.json
@@ -990,6 +999,7 @@ pub fn promote_finding_artifact(
         caveats,
         artifact_paths,
         confirmation: Some(confirmation),
+        economic_delta: replay_economic_delta.unwrap_or_default(),
     };
 
     let finding_json = finding_dir.join("finding.json");
@@ -2001,6 +2011,7 @@ mod tests {
             caveats: Vec::new(),
             artifact_paths: BTreeMap::new(),
             confirmation: None,
+            economic_delta: Default::default(),
         };
         let mut rejected = confirmed.clone();
         rejected.finding_id = "rejected".to_string();
@@ -2081,6 +2092,7 @@ mod tests {
             caveats: Vec::new(),
             artifact_paths: BTreeMap::new(),
             confirmation: None,
+            economic_delta: Default::default(),
         };
         let input = EvmInput {
             txs: Vec::new(),
