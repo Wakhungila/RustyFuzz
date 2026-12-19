@@ -1,4 +1,5 @@
-use crate::satori::types::{SatoriReport, ValidationStatus};
+use crate::satori::types::{EconomicImpact, SatoriReport, ValidationStatus, ValidationVerdict};
+use revm::primitives::U256;
 
 pub fn render_markdown(report: &SatoriReport) -> String {
     let mut out = String::new();
@@ -89,34 +90,42 @@ pub fn render_markdown(report: &SatoriReport) -> String {
             md_code(&verdict.reason)
         ));
     }
-    out.push_str("\n## Validated Findings Only\n\n");
-    let validated = report
-        .validation_verdicts
-        .iter()
-        .filter(|verdict| {
-            matches!(
-                verdict.status,
-                ValidationStatus::ValidatedLocal
-                    | ValidationStatus::ValidatedMinimized
-                    | ValidationStatus::ValidatedEconomicImpact
-            )
-        })
-        .count();
-    if validated == 0 {
+    out.push_str("\n## Validated Findings (Ranked by Economic Impact)\n\n");
+    let validated = ranked_by_economic_impact(
+        report
+            .validation_verdicts
+            .iter()
+            .filter(|verdict| is_validated(&verdict.status)),
+    );
+    if validated.is_empty() {
         out.push_str("No validated findings. Hypotheses remain unconfirmed until local replay/test evidence exists.\n");
-    }
-    out.push_str("\n## Plausible But Unvalidated Items\n\n");
-    for verdict in &report.validation_verdicts {
-        if !matches!(
-            verdict.status,
-            ValidationStatus::ValidatedLocal
-                | ValidationStatus::ValidatedMinimized
-                | ValidationStatus::ValidatedEconomicImpact
-        ) {
+    } else {
+        for verdict in &validated {
             out.push_str(&format!(
-                "- id={} status={:?}\n",
+                "- id={} status={:?} confidence_after_validation={:.2} economic_impact=[{}]\n",
                 md_code(&verdict.hypothesis_id),
-                verdict.status
+                verdict.status,
+                verdict.confidence_after_validation,
+                format_economic_impact(&verdict.economic_impact)
+            ));
+        }
+    }
+    out.push_str("\n## Plausible But Unvalidated Items (Ranked by Economic Impact)\n\n");
+    let unvalidated = ranked_by_economic_impact(
+        report
+            .validation_verdicts
+            .iter()
+            .filter(|verdict| !is_validated(&verdict.status)),
+    );
+    if unvalidated.is_empty() {
+        out.push_str("None.\n");
+    } else {
+        for verdict in &unvalidated {
+            out.push_str(&format!(
+                "- id={} status={:?} economic_impact=[{}]\n",
+                md_code(&verdict.hypothesis_id),
+                verdict.status,
+                format_economic_impact(&verdict.economic_impact)
             ));
         }
     }
@@ -133,6 +142,68 @@ pub fn render_markdown(report: &SatoriReport) -> String {
         out.push_str(&format!("{}\n", md_block(step)));
     }
     out
+}
+
+fn is_validated(status: &ValidationStatus) -> bool {
+    matches!(
+        status,
+        ValidationStatus::ValidatedLocal
+            | ValidationStatus::ValidatedMinimized
+            | ValidationStatus::ValidatedEconomicImpact
+    )
+}
+
+/// Ranks verdicts by economic magnitude, highest first, stable on ties (so
+/// callers that already group validated-before-unvalidated keep that tier
+/// ordering and only reorder within each tier). This is the item-6 "rank by
+/// economic impact, not just validated/unvalidated status" fix: previously
+/// every section here either rendered in raw insertion order or, for
+/// validated findings, rendered nothing but a count.
+fn ranked_by_economic_impact<'a>(
+    verdicts: impl Iterator<Item = &'a ValidationVerdict>,
+) -> Vec<&'a ValidationVerdict> {
+    let mut ranked: Vec<&ValidationVerdict> = verdicts.collect();
+    ranked.sort_by(|left, right| {
+        estimated_profit_wei(&right.economic_impact)
+            .cmp(&estimated_profit_wei(&left.economic_impact))
+    });
+    ranked
+}
+
+/// Parses the decimal `U256` that `economic_impact_from_delta`
+/// (`src/satori/validation/rustyfuzz_runner.rs`) embeds in
+/// `EconomicImpact::protocol_delta` as `"estimated_profit=<wei>"`. `U256`
+/// rather than a signed/float type because `estimated_profit` is always
+/// non-negative and can be far larger than fits in `i128`/`f64` without
+/// losing precision -- this is the one magnitude on `EconomicImpact` that
+/// can't cancel itself out the way attacker/victim deltas can when a value
+/// is moved internally between accounts the fuzzer doesn't attribute to
+/// either side. Missing or unparseable impact data ranks as zero, which
+/// sorts an un-evidenced finding below any finding with a real number
+/// attached rather than crashing or silently reordering by insertion order.
+fn estimated_profit_wei(impact: &Option<EconomicImpact>) -> U256 {
+    impact
+        .as_ref()
+        .and_then(|impact| impact.protocol_delta.as_deref())
+        .and_then(|value| value.strip_prefix("estimated_profit="))
+        .and_then(|digits| U256::from_str_radix(digits, 10).ok())
+        .unwrap_or_default()
+}
+
+fn format_economic_impact(impact: &Option<EconomicImpact>) -> String {
+    match impact {
+        None => "none".to_string(),
+        Some(impact) => format!(
+            "type={} attacker_delta={} victim_delta={} {}",
+            impact.impact_type,
+            impact.attacker_delta.as_deref().unwrap_or("unknown"),
+            impact.victim_delta.as_deref().unwrap_or("unknown"),
+            impact
+                .protocol_delta
+                .as_deref()
+                .unwrap_or("estimated_profit=unknown")
+        ),
+    }
 }
 
 fn md_code(value: &str) -> String {
@@ -183,8 +254,140 @@ mod tests {
             next_steps: vec!["bind targets".to_string()],
         };
         let md = render_markdown(&report);
-        assert!(md.contains("Validated Findings Only"));
+        assert!(md.contains("Validated Findings (Ranked by Economic Impact)"));
         assert!(md.contains("Budget / Call Summary"));
+    }
+
+    fn verdict(
+        id: &str,
+        status: ValidationStatus,
+        estimated_profit: Option<&str>,
+    ) -> ValidationVerdict {
+        ValidationVerdict {
+            hypothesis_id: id.to_string(),
+            job_id: None,
+            status,
+            proof_status: crate::satori::types::ProofStatus::HeuristicOnly,
+            reason: "test".to_string(),
+            artifacts: Vec::new(),
+            economic_impact: estimated_profit.map(|profit| EconomicImpact {
+                impact_type: "economic_delta".to_string(),
+                attacker_delta: Some("100".to_string()),
+                victim_delta: Some("-100".to_string()),
+                protocol_delta: Some(format!("estimated_profit={profit}")),
+                evidence: Vec::new(),
+            }),
+            confidence_after_validation: 0.5,
+        }
+    }
+
+    #[test]
+    fn validated_findings_are_ranked_by_descending_economic_impact() {
+        let report = SatoriReport {
+            run_id: "r".to_string(),
+            project_summary: "summary".to_string(),
+            tool_status: Vec::new(),
+            protocol_model: ProtocolModel::default(),
+            critical_functions: Vec::new(),
+            hypotheses: Vec::new(),
+            rejected_hypotheses: Vec::new(),
+            jobs: Vec::new(),
+            foundry_pocs: Vec::new(),
+            validation_verdicts: vec![
+                verdict("small", ValidationStatus::ValidatedLocal, Some("100")),
+                verdict(
+                    "huge",
+                    ValidationStatus::ValidatedMinimized,
+                    Some("999999999999999999999999"),
+                ),
+                verdict("no-impact-data", ValidationStatus::ValidatedLocal, None),
+                verdict(
+                    "medium",
+                    ValidationStatus::ValidatedEconomicImpact,
+                    Some("500"),
+                ),
+            ],
+            external_findings: Vec::new(),
+            budget: BudgetReport::default(),
+            next_steps: Vec::new(),
+        };
+        let md = render_markdown(&report);
+        let section_start = md
+            .find("## Validated Findings (Ranked by Economic Impact)")
+            .unwrap();
+        let section_end = md.find("## Plausible But Unvalidated Items").unwrap();
+        let section = &md[section_start..section_end];
+        let huge_pos = section.find("id=``` huge ```").unwrap();
+        let medium_pos = section.find("id=``` medium ```").unwrap();
+        let small_pos = section.find("id=``` small ```").unwrap();
+        let no_impact_pos = section.find("id=``` no-impact-data ```").unwrap();
+        assert!(huge_pos < medium_pos, "{section}");
+        assert!(medium_pos < small_pos, "{section}");
+        assert!(small_pos < no_impact_pos, "{section}");
+    }
+
+    #[test]
+    fn unvalidated_items_are_ranked_by_descending_economic_impact_too() {
+        let report = SatoriReport {
+            run_id: "r".to_string(),
+            project_summary: "summary".to_string(),
+            tool_status: Vec::new(),
+            protocol_model: ProtocolModel::default(),
+            critical_functions: Vec::new(),
+            hypotheses: Vec::new(),
+            rejected_hypotheses: Vec::new(),
+            jobs: Vec::new(),
+            foundry_pocs: Vec::new(),
+            validation_verdicts: vec![
+                verdict("quiet", ValidationStatus::PlausibleUnvalidated, Some("10")),
+                verdict("loud", ValidationStatus::RustyFuzzSignal, Some("5000")),
+            ],
+            external_findings: Vec::new(),
+            budget: BudgetReport::default(),
+            next_steps: Vec::new(),
+        };
+        let md = render_markdown(&report);
+        let section_start = md.find("## Plausible But Unvalidated Items").unwrap();
+        let section_end = md.find("## Budget / Call Summary").unwrap();
+        let section = &md[section_start..section_end];
+        let loud_pos = section.find("id=``` loud ```").unwrap();
+        let quiet_pos = section.find("id=``` quiet ```").unwrap();
+        assert!(loud_pos < quiet_pos, "{section}");
+    }
+
+    #[test]
+    fn empty_validated_and_unvalidated_sections_render_clearly() {
+        let report = SatoriReport {
+            run_id: "r".to_string(),
+            project_summary: "summary".to_string(),
+            tool_status: Vec::new(),
+            protocol_model: ProtocolModel::default(),
+            critical_functions: Vec::new(),
+            hypotheses: Vec::new(),
+            rejected_hypotheses: Vec::new(),
+            jobs: Vec::new(),
+            foundry_pocs: Vec::new(),
+            validation_verdicts: Vec::new(),
+            external_findings: Vec::new(),
+            budget: BudgetReport::default(),
+            next_steps: Vec::new(),
+        };
+        let md = render_markdown(&report);
+        assert!(md.contains("No validated findings."));
+        assert!(md.contains("None.\n"));
+    }
+
+    #[test]
+    fn estimated_profit_wei_defaults_to_zero_on_missing_or_malformed_data() {
+        assert_eq!(estimated_profit_wei(&None), U256::ZERO);
+        let malformed = Some(EconomicImpact {
+            impact_type: "economic_delta".to_string(),
+            attacker_delta: None,
+            victim_delta: None,
+            protocol_delta: Some("not_a_number".to_string()),
+            evidence: Vec::new(),
+        });
+        assert_eq!(estimated_profit_wei(&malformed), U256::ZERO);
     }
 
     #[test]
