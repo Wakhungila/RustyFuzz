@@ -768,18 +768,32 @@ async fn run_auto_symseed(config: &Config, budget_secs: u64) -> Option<std::path
         );
         return None;
     };
-    let out_dir = std::env::temp_dir().join(format!("rustyfuzz-auto-symseed-{}", Uuid::new_v4()));
+    // Keep the generated seeds inside the campaign corpus so both the single-process and the
+    // brokered worker paths can import them from the same place, and so the run keeps them as
+    // provenance. Clear any stale directory from an earlier attempt first.
+    let out_dir = std::path::Path::new(&config.corpus_dir).join("symbolic_seeds");
+    if out_dir.exists() {
+        if let Err(err) = std::fs::remove_dir_all(&out_dir) {
+            log::warn!("auto-symseed: could not clear stale dir {out_dir:?}: {err:#}; skipping");
+            return None;
+        }
+    }
     if let Err(err) = std::fs::create_dir_all(&out_dir) {
         log::warn!("auto-symseed: could not create output dir {out_dir:?}: {err:#}; skipping");
         return None;
     }
+    // The script runs from the campaign working directory, while the user's --fixture/--abi/
+    // --invariants paths may be relative to their own cwd; resolve them before spawning so a
+    // relative path never turns into "file not found" inside the seeding subprocess.
+    let abs =
+        |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
     let mut command = tokio::process::Command::new("python3");
     command
         .arg(&script)
         .arg("--fixture")
-        .arg(fixture)
+        .arg(abs(fixture))
         .arg("--abi")
-        .arg(abi)
+        .arg(abs(abi))
         .arg("--out")
         .arg(&out_dir)
         .arg("--budget")
@@ -790,7 +804,7 @@ async fn run_auto_symseed(config: &Config, budget_secs: u64) -> Option<std::path
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     if let Some(invariants) = config.predicate_invariants.as_deref() {
-        command.arg("--invariants").arg(invariants);
+        command.arg("--invariants").arg(abs(invariants));
     }
     log::info!(
         "auto-symseed: running symseed.py (budget {budget_secs}s) against fixture={fixture} \
@@ -1323,7 +1337,7 @@ async fn run_fuzz_campaign_with_cancellation_inner(
     rustyfuzz_artifacts::fsutil::set_relaxed_fsync(
         std::env::var_os("RUSTYFUZZ_STRICT_FSYNC").is_none(),
     );
-    let config = config.with_isolated_paths();
+    let mut config = config.with_isolated_paths();
     config.ensure_state_isolation()?;
     let run_nonce = Uuid::new_v4().to_string();
     let multi_worker_checkpoint = config.hardened_defi.checkpoint.is_some()
@@ -1336,6 +1350,24 @@ async fn run_fuzz_campaign_with_cancellation_inner(
     } else {
         super::checkpoint::CheckpointSession::open(&config)?
     };
+    // Run the bytecode symbolic executor once, before the single-process / brokered split, so
+    // every worker imports the same solved seed inputs instead of each worker running its own
+    // solver (or, as before, the brokered path ignoring the stage completely). Skipped on a
+    // resumed checkpoint: the corpus already holds the seeds from the earlier run.
+    if config.seed_inputs_dir.is_none()
+        && checkpoint_session
+            .as_ref()
+            .and_then(|session| session.saved.as_ref())
+            .is_none()
+    {
+        if let Some(budget) = config.auto_symseed_budget_secs {
+            if let Some(dir) = run_auto_symseed(&config, budget).await {
+                config.seed_inputs_dir = Some(dir.display().to_string());
+            }
+        }
+    }
+    // Never run the stage again inside a worker or the single-process campaign.
+    config.auto_symseed_budget_secs = None;
     let start_time = Instant::now();
 
     let monitor = SimpleMonitor::new(|s| {
@@ -2005,6 +2037,22 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                                 bundle_id,
                                 inserted_seed_count
                             );
+                        }
+                    }
+
+                    // Symbolic-execution seeds (`--seed-inputs`, or the auto-symseed stage run
+                    // by the launcher before workers start). Every worker imports the same set
+                    // into its own corpus; invalid seeds fail startup loudly, matching the
+                    // single-process path rather than silently starting unseeded.
+                    if let Some(dir) = config.seed_inputs_dir.as_deref() {
+                        let loaded = load_seed_inputs_dir(std::path::Path::new(dir))
+                            .map_err(|err| libafl::Error::unknown(format!("seed inputs: {err:#}")))?;
+                        if !loaded.is_empty() {
+                            log::info!("Imported {} seed input(s) from `{}`", loaded.len(), dir);
+                            for input in loaded {
+                                state.corpus_mut().add(Testcase::new(input))?;
+                                inserted_seed_count += 1;
+                            }
                         }
                     }
 
@@ -3600,23 +3648,10 @@ async fn run_single_process_campaign(
             }
         }
 
-        // `seed_inputs_dir` explicitly given wins outright (the caller already did the symbolic
-        // seeding themselves, possibly with a bigger budget or different flags than the
-        // auto-stage would use); auto-symseed only runs to fill the gap when nothing was given.
-        let auto_symseed_dir = if config.seed_inputs_dir.is_none() {
-            match config.auto_symseed_budget_secs {
-                Some(budget) => run_auto_symseed(&config, budget).await,
-                None => None,
-            }
-        } else {
-            None
-        };
-        let effective_seed_dir = config
-            .seed_inputs_dir
-            .clone()
-            .or_else(|| auto_symseed_dir.as_ref().map(|p| p.display().to_string()));
-        if let Some(dir) = &effective_seed_dir {
-            let loaded = load_seed_inputs_dir(std::path::Path::new(dir))?;
+        // `seed_inputs_dir` was resolved before the split (explicitly, or by the auto-symseed
+        // stage above), so the same directory is imported here and by every brokered worker.
+        if let Some(dir) = config.seed_inputs_dir.clone() {
+            let loaded = load_seed_inputs_dir(std::path::Path::new(&dir))?;
             log::info!("Imported {} seed input(s) from `{}`", loaded.len(), dir);
             for input in loaded {
                 imported_seed_inputs.push(input.clone());
@@ -3624,9 +3659,6 @@ async fn run_single_process_campaign(
                 state.corpus_mut().add(Testcase::new(input))?;
                 inserted_seed_count += 1;
             }
-        }
-        if let Some(dir) = &auto_symseed_dir {
-            let _ = std::fs::remove_dir_all(dir);
         }
 
         if !hardened_seed_candidates.is_empty() {

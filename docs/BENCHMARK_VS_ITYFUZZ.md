@@ -165,6 +165,36 @@ Oracle fixes: Reentrancy requires the target to have called out (harness dispatc
 qualifies); GenericAccounting is informational. Maze artifacts dropped from ~47 to 2 per run; autonomous
 gate 5/5, replay gate 5/5 with 0 false positives on 10 negative controls.
 
+## In-fuzzer symbolic seeding stage (2026-12-21)
+
+The bytecode symbolic executor is now wired into `rusty-fuzz fuzz` as a seeding stage
+(`--auto-symseed-budget-secs N`). It runs once in the launcher before the single-process /
+brokered split, writes seeds under `inputs/symbolic_seeds/`, and both paths import them.
+For mapping-sum invariants (Daedaluzz-style `sum(bN) <= 0`) the stage now picks the
+concrete-state BFS (`explore`), which is parallelized across up to 4 worker processes; the
+symbolic-depth engine is kept for dynamic types, non-target entry points, and general predicates.
+The benchmark script passes the flag (`--auto-symseed-budget-secs`, default 120) and can run
+RustyFuzz alone when `--ityfuzz` is omitted.
+
+Judge-confirmed bugs, mazes 0-4, seed 1, 4-core sandbox. Each maze ran **120 s symbolic seeding,
+then 120 s fuzzing** (about 4 min wall clock per maze):
+
+| maze | bugs | RustyFuzz confirmed | fuzz execs |
+|---|---|---|---|
+| 0 | 43 | 31 | 12,476 |
+| 1 | 40 | 25 | 12,834 |
+| 2 | 45 | 31 | 14,240 |
+| 3 | 41 | 27 | 27,105 |
+| 4 | 41 | 31 | 19,326 |
+| **total** | **210** | **145 (69%)** | |
+
+This is above ItyFuzz's earlier 78/210 and close to the 148 reachable ceiling, but it is **not** a
+same-budget head-to-head: ItyFuzz was not re-run here, and RustyFuzz used 240 s total per maze
+(120 s of it symbolic seeding on 4 cores). The earlier 120 s fuzzing-only run confirmed 12.7 per
+seed (union 21), so the gain comes from the symbolic seeding stage.
+Reproduce: `python3 scripts/bench/daedaluzz.py --daedaluzz <clone> --work <dir> \
+  --solcjs-dir <dir> --mazes 0,1,2,3,4 --secs 120 --seed 1 --auto-symseed-budget-secs 120`.
+
 ## Methodology and caveats (read before quoting any number)
 - Headline = judge-verified rows only (120 s table above). Every oracle-counted row earlier in this file is
   **not comparable / not judge-verified** and is kept only as history.

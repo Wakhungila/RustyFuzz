@@ -9,7 +9,7 @@ the shortest tx sequence that first sets every storage slot of interest.
 
 No source or ABI parsing: only bytecode, selectors and a fixture.
 """
-import json, sys, time
+import json, os, sys, time
 import z3
 from Crypto.Hash import keccak
 
@@ -110,13 +110,14 @@ def read_storage(p, k):
 class Exec:
     def __init__(self, code, calldata_words, selector, caller=int('13' * 20, 16), timeout_ms=3000, max_steps=200000,
                  calldata_bytes=None, code_map=None, callee_storage=None, self_addr=None, call_depth=0,
-                 call_depth_cap=1, ancestors=None, ancestor_code=None):
+                 call_depth_cap=1, ancestors=None, ancestor_code=None, call_value=0):
         self.code, self.jd = code, disasm_jumpdests(code)
         self.sel = selector
         self.W = calldata_words
         self.cdbytes = calldata_bytes  # raw byte list (dispatched callee); overrides sel/W when set
         self.cdsize = len(calldata_bytes) if calldata_bytes is not None else 4 + 32 * len(calldata_words)
         self.caller = caller
+        self.call_value = call_value
         self.timeout, self.max_steps = timeout_ms, max_steps
         # Real external-call dispatch (see the CALL/STATICCALL case): code_map gives the bytecode of
         # OTHER accounts this execution is allowed to actually call into (vs. the default of havocing
@@ -139,7 +140,7 @@ class Exec:
         self.ancestors = ancestors or {}
         self.ancestor_code = ancestor_code or {}
 
-    def dispatch_call(self, p, addr_c, data, osv, static):
+    def dispatch_call(self, p, addr_c, data, osv, static, call_value=0):
         """Actually executes a known callee's bytecode for a CALL/STATICCALL whose target and 4-byte
         selector are concrete (argument bytes past the selector may still be symbolic). One real
         dispatch can itself branch (the callee has its own JUMPIs), so this returns a list of outcome
@@ -183,7 +184,8 @@ class Exec:
                             timeout_ms=self.timeout, max_steps=self.max_steps, calldata_bytes=data,
                             code_map=self.code_map, callee_storage=self.callee_storage, self_addr=addr_c,
                             call_depth=self.call_depth + 1, call_depth_cap=self.call_depth_cap,
-                            ancestors=child_ancestors, ancestor_code=child_ancestor_code)
+                            ancestors=child_ancestors, ancestor_code=child_ancestor_code,
+                            call_value=call_value)
         outcomes = []
         for sub_p, res in callee_exec.run({}, base=child):
             # STATICCALL forbids the callee from writing its own storage; the real EVM reverts the
@@ -229,7 +231,7 @@ class Exec:
     # ---- calldata ----
     def cdbyte(self, i):
         if self.cdbytes is not None:
-            return self.cdbytes[i] if i < self.cdsize else z3.BitVecVal(0, 8)
+            return z3.BitVecVal(self.cdbytes[i], 8) if i < self.cdsize else z3.BitVecVal(0, 8)
         if i < 4: return z3.BitVecVal(self.sel[i], 8)
         if i >= self.cdsize: return z3.BitVecVal(0, 8)
         w, o = divmod(i - 4, 32)
@@ -370,7 +372,7 @@ class Exec:
                 # placeholder only when self_addr isn't set (single-target callers that never cared).
                 st.append(BV(self.self_addr if self.self_addr is not None else 0x6200000000000000000000000000000000000001))
             elif op == 0x32 or op == 0x33: st.append(BV(self.caller))
-            elif op == 0x34: st.append(BV(0))
+            elif op == 0x34: st.append(BV(self.call_value))
             elif op == 0x35: st.append(self.cdload(need(st.pop(), "calldataload off")))
             elif op == 0x36: st.append(BV(self.cdsize))
             elif op == 0x37:
@@ -408,7 +410,9 @@ class Exec:
                 dispatchable = addr_c is not None and (addr_c in self.code_map or addr_c in self.ancestors)
                 if op in (0xF1, 0xFA) and dispatchable and self.call_depth < self.call_depth_cap:
                     if len(data) >= 4 and all(conc(b) is not None for b in data[:4]):
-                        outcomes = self.dispatch_call(p, addr_c, data, osv, static=(op == 0xFA)) or None
+                        vc = conc(val)
+                        outcomes = self.dispatch_call(p, addr_c, data, osv, static=(op == 0xFA),
+                                                       call_value=(vc if vc is not None else 0)) or None
                 if outcomes:
                     base_snap = p.fork()  # state right after popping this call's own args
                     for i, outcome in enumerate(outcomes):
@@ -530,65 +534,143 @@ def freeze(p, m):
     return tuple(sorted((k, v) for k, v in final_store(p, m).items() if v))
 
 
-def explore(code, sigs, nargs, init_store, watch, max_states=100000, max_frontier=40, budget_s=600, caller=int('13' * 20, 16), log=print):
+_BFS_CTX = {}
+
+
+def _bfs_init(code, caller, watch):
+    _BFS_CTX["code"] = code
+    _BFS_CTX["caller"] = caller
+    _BFS_CTX["watch"] = watch
+
+
+def _watch_hits(p, m, watch):
+    hits = []
+    for slot, val in p.wlog:
+        sl = m.eval(slot, model_completion=True).as_long()
+        if sl in watch and m.eval(val, model_completion=True).as_long() != 0:
+            hits.append(watch[sl])
+    return hits
+
+
+def _bfs_state(task):
+    """Run every signature on one concrete storage state; solve each completed path with its
+    full accumulated path condition (all JUMPI conditions along that path). Returns per-signature
+    results for the parent to merge in deterministic order.
+
+    This function is a module-level worker so it can run in a process pool. It does not touch
+    `seen`/`found`; the parent does the first-seen deduplication and label filtering.
+    """
+    stt, specs, deadline = task
+    code, caller, watch = _BFS_CTX["code"], _BFS_CTX["caller"], _BFS_CTX["watch"]
+    out = []
+    for sig, sel, nargs in specs:
+        if time.time() > deadline:
+            break
+        W = [z3.BitVec(f"a{i}", 256) for i in range(nargs)]
+        ex = Exec(code, W, sel, caller=caller)
+        rec = dict(sig=sig, paths=0, calls=0, giveup=0, sat=0, unsat=0,
+                   reasons={}, found=[], outcomes=[])
+        for p, res in ex.run(dict(stt)):
+            rec["paths"] += 1
+            rec["calls"] += len(p.calls)
+            if res == "giveup":
+                rec["giveup"] += 1
+                rec["reasons"][p.giveup_reason] = rec["reasons"].get(p.giveup_reason, 0) + 1
+                # still harvest bug writes made before the unsupported construct
+                if p.wlog and time.time() <= deadline:
+                    r = solve_path(p, W)
+                    if r:
+                        for lab in _watch_hits(p, r[1], watch):
+                            rec["found"].append((lab, r[0]))
+                continue
+            if res not in ("stop", "return"):
+                continue
+            if time.time() > deadline:
+                continue
+            r = solve_path(p, W)
+            if r is None:
+                rec["unsat"] += 1
+                continue
+            rec["sat"] += 1
+            args, m = r
+            if p.wlog and freeze(p, m) == tuple(kv for kv in stt):
+                # The arbitrary model made the call a no-op on storage (e.g. amount=0). Ask for
+                # one that changes some slot, so the state machine actually advances.
+                base = Path(dict(stt))
+                diff = z3.Or(*[v != ex.sload(base, k) for k, v in p.wlog])
+                r2 = solve_path_with(p, W, diff)
+                if r2:
+                    args, m = r2
+            for lab in _watch_hits(p, m, watch):
+                rec["found"].append((lab, args))
+            new = tuple(kv for kv in freeze(p, m) if kv[0] not in watch)
+            rec["outcomes"].append((new, args))
+        out.append(rec)
+    return out
+
+
+def explore(code, sigs, nargs, init_store, watch, max_states=100000, max_frontier=40, budget_s=600,
+            caller=int('13' * 20, 16), log=print, jobs=None):
     """BFS over concrete storage states.
 
     sigs: list of signatures (each takes `nargs` words) or {sig: nargs}.
     watch: {slot -> label}; the shortest tx sequence that first writes a non-zero value
     to a watched slot is returned in `found`. `seen` maps every distinct (non-watched)
     storage state to the shortest sequence reaching it, so callers can also seed from states.
+
+    `jobs`: worker processes for exploring one frontier level in parallel (default: up to 4).
+    Results are merged in task order, so the generated sequences do not depend on timing.
     """
+    if jobs is None:
+        jobs = min(4, os.cpu_count() or 1)
     t0 = time.time()
+    deadline = t0 + budget_s
     widths = sigs if isinstance(sigs, dict) else {s: nargs for s in sigs}
-    Ws = {s: [z3.BitVec(f"a{i}", 256) for i in range(n)] for s, n in widths.items()}
-    sels = {s: selector(s) for s in widths}
+    specs = [(s, selector(s), n) for s, n in widths.items()]
     start = tuple(sorted((k, v) for k, v in init_store.items() if v and k not in watch))
     seen, frontier, found = {start: []}, [start], {}
     stats = dict(paths=0, giveup=0, sat=0, unsat=0, calls=0)
     reasons = {}
 
-    def harvest(p, m, seq):
-        for slot, val in p.wlog:
-            sl = m.eval(slot, model_completion=True).as_long()
-            if sl in watch and watch[sl] not in found and m.eval(val, model_completion=True).as_long() != 0:
-                found[watch[sl]] = seq
-
-    while frontier and len(seen) < max_states and time.time() - t0 < budget_s:
-        nxt = []
-        for stt in frontier[:max_frontier]:
-            if time.time() - t0 > budget_s: break
-            for s, sel in sels.items():
-                W = Ws[s]
-                ex = Exec(code, W, sel, caller=caller)
-                for p, res in ex.run(dict(stt)):
-                    stats["paths"] += 1
-                    stats["calls"] += len(p.calls)
-                    if res == "giveup":
-                        stats["giveup"] += 1
-                        reasons[p.giveup_reason] = reasons.get(p.giveup_reason, 0) + 1
-                        if p.wlog:  # still harvest bug writes made before the unsupported construct
-                            r = solve_path(p, W)
-                            if r: harvest(p, r[1], seen[stt] + [(s, r[0])])
-                        continue
-                    if res not in ("stop", "return"): continue
-                    r = solve_path(p, W)
-                    if r is None: stats["unsat"] += 1; continue
-                    stats["sat"] += 1
-                    args, m = r
-                    if p.wlog and freeze(p, m) == tuple(kv for kv in stt):
-                        # The arbitrary model made the call a no-op on storage (e.g. amount=0). Ask for
-                        # one that changes some slot, so the state machine actually advances.
-                        base = Path(dict(stt))
-                        diff = z3.Or(*[v != ex.sload(base, k) for k, v in p.wlog])
-                        r2 = solve_path_with(p, W, diff)
-                        if r2: args, m = r2
-                    seq = seen[stt] + [(s, args)]
-                    harvest(p, m, seq)
-                    new = tuple(kv for kv in freeze(p, m) if kv[0] not in watch)
-                    if new not in seen:
-                        seen[new] = seq; nxt.append(new)
-        frontier = nxt
-        log(f"depth frontier={len(frontier)} states={len(seen)} found={len(found)} {stats} t={time.time()-t0:.0f}s")
+    pool = None
+    if jobs > 1:
+        import multiprocessing as mp
+        ctx = mp.get_context("spawn")
+        pool = ctx.Pool(processes=jobs, initializer=_bfs_init, initargs=(code, caller, watch))
+    else:
+        _bfs_init(code, caller, watch)
+    try:
+        while frontier and len(seen) < max_states and time.time() < deadline:
+            level = frontier[:max_frontier]
+            tasks = [(stt, specs, deadline) for stt in level]
+            if pool is not None:
+                level_results = pool.map(_bfs_state, tasks, chunksize=1)
+            else:
+                level_results = [_bfs_state(t) for t in tasks]
+            nxt = []
+            for stt, recs in zip(level, level_results):
+                seq_base = seen[stt]
+                for rec in recs:
+                    stats["paths"] += rec["paths"]
+                    stats["calls"] += rec["calls"]
+                    stats["giveup"] += rec["giveup"]
+                    stats["sat"] += rec["sat"]
+                    stats["unsat"] += rec["unsat"]
+                    for reason, count in rec["reasons"].items():
+                        reasons[reason] = reasons.get(reason, 0) + count
+                    for lab, args in rec["found"]:
+                        if lab not in found:
+                            found[lab] = seq_base + [(rec["sig"], args)]
+                    for new, args in rec["outcomes"]:
+                        if new not in seen:
+                            seen[new] = seq_base + [(rec["sig"], args)]
+                            nxt.append(new)
+            frontier = nxt
+            log(f"depth frontier={len(frontier)} states={len(seen)} found={len(found)} {stats} t={time.time()-t0:.0f}s")
+    finally:
+        if pool is not None:
+            pool.close()
+            pool.join()
     if reasons: log(f"giveup reasons: {sorted(reasons.items(), key=lambda x: -x[1])[:5]}")
     return found, seen, stats
 

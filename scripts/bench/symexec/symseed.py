@@ -42,6 +42,7 @@ def main():
     ap.add_argument("--fixture", required=True); ap.add_argument("--abi", required=True)
     ap.add_argument("--invariants"); ap.add_argument("--out", required=True)
     ap.add_argument("--budget", type=int, default=600); ap.add_argument("--symbolic-depth", type=int, default=0, help="multi-tx symbolic execution depth (storage kept symbolic); 0 = concrete-state BFS"); ap.add_argument("--emit-states", type=int, default=0)
+    ap.add_argument("--jobs", type=int, default=None, help="worker processes for concrete-state BFS (default: up to 4 cores)")
     ap.add_argument("--entry", help="account address to explore as the top-level transaction target, "
                      "instead of --fixture's own `target` (e.g. an attacker contract whose entry "
                      "points call into the real target). Needs --entry-abi. The real `target` stays "
@@ -117,9 +118,32 @@ def main():
                 h = int.from_bytes(k256(preimage), "big")
                 watch[h] = name
     caller = int(fx["attacker"], 16)
+
+    def mapping_sum_only(doc):
+        """True when every invariant predicate is just `sum(<mapping>) <= 0` (or equivalent).
+        Those are exactly the "some mapped slot became non-zero" conditions the concrete-state
+        BFS (`explore`) watches natively, so the faster BFS can be used instead of the
+        symbolic-depth engine. Any other predicate shape still needs the symbolic engine."""
+        invs = doc.get("invariants") if doc else None
+        if not invs:
+            return True
+        syms = doc.get("symbols", {})
+        for inv in invs:
+            m = re.fullmatch(r"\s*sum\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*"
+                             r"(?:<=\s*0|==\s*0|<\s*1)\s*", inv.get("predicate", ""))
+            if not m or syms.get(m.group(1), {}).get("kind") != "mapping":
+                return False
+        return True
+
+    # The symbolic-depth engine is needed for dynamic types, a non-victim entry point, or
+    # predicates that are more than a mapping-sum watch. Otherwise the concrete-state BFS is
+    # both faster and the engine validated on the Daedaluzz mazes.
+    use_symbolic = bool(a.symbolic_depth) and not (
+        watch and entry == victim and mapping_sum_only(inv_doc)
+    )
     print(f"entry={entry} funcs/variants={len(widths)} (dynamic-type functions expanded: {dyn_variants}) "
-          f"skipped(unsupported params)={skipped} watched={len(watch)}")
-    if a.symbolic_depth:
+          f"skipped(unsupported params)={skipped} watched={len(watch)} engine={'symbolic' if use_symbolic else 'bfs'}")
+    if use_symbolic:
         # General invariant predicates (any comparison over `sum(mapping)` / masked `slot` symbols,
         # not just "some mapping entry became non-zero") are only usable in the symbolic-depth mode,
         # because checking one needs the whole-path storage model, not a single write.
@@ -134,7 +158,7 @@ def main():
                                         code_map=code_map, callee_storage=callee_storage, self_addr=int(entry, 16))
         seen = {}
     else:
-        found, seen, stats = explore(code, widths, 0, init, watch, budget_s=a.budget, caller=caller)
+        found, seen, stats = explore(code, widths, 0, init, watch, budget_s=a.budget, caller=caller, jobs=a.jobs)
 
     def dump(seq, name):
         txs = []
@@ -150,7 +174,7 @@ def main():
         for st, seq in sorted(seen.items(), key=lambda kv: len(kv[1])):
             if not seq or n >= a.emit_states: continue
             dump(seq, f"state{n}.json"); n += 1
-    denom = len(inv_doc["invariants"]) if (a.symbolic_depth and inv_doc and inv_doc.get("invariants")) else len(watch)
+    denom = len(inv_doc["invariants"]) if (use_symbolic and inv_doc and inv_doc.get("invariants")) else len(watch)
     print(f"SYMSEED found={len(found)}/{denom} states_seen={len(seen)} state_seeds={n} stats={stats}")
 
 
