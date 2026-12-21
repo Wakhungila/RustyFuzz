@@ -230,6 +230,80 @@ not a back-to-back head-to-head: ItyFuzz was not re-run in this session, the sym
 to 4 worker processes while ItyFuzz ran on one core, and RustyFuzz's count includes judge-confirmed
 symbolic seeds plus corpus inputs while ItyFuzz's number comes from its typed-bug event.
 
+### Same-budget, same-core back-to-back run (2026-12-21)
+
+Both tools ran in the same session on mazes 0-4, one after the other, each pinned to the same
+single CPU with `taskset -c 0` and each given 120 s wall clock per maze. RustyFuzz's background
+symbolic BFS was limited to one worker (`RUSTYFUZZ_SYMSEED_JOBS=1`, passed by the new `--cpu`
+option of `scripts/bench/daedaluzz.py`); the earlier shared-clock run used up to 4 cores.
+ItyFuzz was the official Linux amd64 release binary `nightly-35b7f08` (2025-06-27).
+RustyFuzz: single seed (`--rng-seed 1`), single-process, replay-judge confirmed ids from the
+campaign corpus and `symbolic_seeds/`. ItyFuzz: ids from its `Invariant "N" violated` output.
+Raw output: `benchmarks/results/daedaluzz/h2h_1core_120s.{json,log}`.
+
+| maze | bugs | ItyFuzz | RustyFuzz | both | only ItyFuzz | only RustyFuzz | RustyFuzz execs |
+|---|---|---|---|---|---|---|---|
+| 0 | 43 | 16 | 12 | 7 | 9 | 5 | 27,967 |
+| 1 | 40 | 16 | 18 | 12 | 4 | 6 | 31,780 |
+| 2 | 45 | 15 | 18 | 5 | 10 | 13 | 29,295 |
+| 3 | 41 | 13 | 22 | 8 | 5 | 14 | 32,837 |
+| 4 | 41 | 15 | 19 | 10 | 5 | 9 | 37,654 |
+| **total** | **210** | **75 (36%)** | **89 (42%)** | **42** | **33** | **47** | |
+
+Result: RustyFuzz confirmed 89/210 versus ItyFuzz 75/210 on the same one-core, 120 s budget.
+RustyFuzz found 47 bugs ItyFuzz did not report and ItyFuzz found 33 that RustyFuzz did not
+confirm. The two tools overlap on 42 bugs. RustyFuzz is lower than the 137/210 shared-clock
+result above because that run gave its symbolic seeding up to 4 cores and this run gives both
+tools one core. Each tool ran once per maze; no seed variance is measured for this row, and
+ItyFuzz's run-to-run variance is also unmeasured.
+
+### Five-seed variance run (2026-12-21)
+
+Same setup as above: mazes 0-4, 120 s per run per maze, both tools pinned to CPU 0 with
+`taskset -c 0`, RustyFuzz symbolic seeding limited to one worker. Change from the run above:
+each tool ran 5 times per maze. `scripts/bench/daedaluzz.py --seeds 1,2,3,4,5` now gives both
+tools one run per seed (ItyFuzz has no seed flag; its 5 runs are independent samples). For each
+maze, the 5 ItyFuzz runs ran back to back, then the 5 RustyFuzz runs (seed 1-5). RustyFuzz was
+rebuilt at commit `f98ee9e`; ItyFuzz is the same release binary. Raw output:
+`benchmarks/results/daedaluzz/h2h_1core_120s_seeds1-5.{json,log}`.
+
+Per-seed total bug ids found (out of 210):
+
+| seed | ItyFuzz | RustyFuzz | gap (RustyFuzz - ItyFuzz) |
+|---|---|---|---|
+| 1 | 76 | 79 | +3 |
+| 2 | 82 | 93 | +11 |
+| 3 | 78 | 93 | +15 |
+| 4 | 78 | 95 | +17 |
+| 5 | 77 | 92 | +15 |
+| **mean** | **78.2** | **90.4** | **+12.2** |
+| **range** | 76-82 | 79-95 | +3 to +17 |
+| **sample SD** | 2.3 | 6.5 | 5.6 |
+
+The mean gap of +12.2 has a 95% confidence interval of about +5.3 to +19.1 (t-test, n=5).
+RustyFuzz is higher in total in all 5 paired runs. Per maze (mean, range over 5 runs):
+
+| maze | bugs | ItyFuzz mean | ItyFuzz range | RustyFuzz mean | RustyFuzz range | gap mean | gap range |
+|---|---|---|---|---|---|---|---|
+| 0 | 43 | 14.8 | 13-18 | 7.8 | 4-10 | -7.0 | -10 to -4 |
+| 1 | 40 | 16.6 | 16-17 | 20.6 | 16-24 | +4.0 | -1 to +7 |
+| 2 | 45 | 16.4 | 15-18 | 21.2 | 19-24 | +4.8 | +3 to +6 |
+| 3 | 41 | 15.2 | 15-16 | 23.0 | 22-24 | +7.8 | +7 to +9 |
+| 4 | 41 | 15.2 | 14-16 | 17.8 | 10-24 | +2.6 | -6 to +8 |
+
+Union over the 5 runs: ItyFuzz 91/210, RustyFuzz 113/210. Both tools found 74 of the same bug
+ids, 17 only ItyFuzz found, and 39 only RustyFuzz found.
+
+What this shows and what it does not show:
+- The total lead of RustyFuzz over ItyFuzz is stable across these 5 paired runs (+3 to +17).
+- The lead is not stable in every maze: on maze 0 RustyFuzz is lower in all 5 runs, and mazes 1
+  and 4 have negative gaps in some runs. Maze-level deltas of a few bugs are within noise.
+- RustyFuzz varies more than ItyFuzz in total (SD 6.5 vs 2.3), mostly on mazes 1 and 4.
+- This seed-1 row differs from the single run in the section above (RustyFuzz 79 vs 89; maze 0:
+  7 vs 12; maze 4: 10 vs 19; ItyFuzz 76 vs 75). The binary is from the same commit, so build,
+  machine state and run order add variance beyond the RNG seed. Do not mix rows from the two runs.
+- Both tools still found fewer than half the bugs on one core with 120 s per maze.
+
 ## Methodology and caveats (read before quoting any number)
 - Headline = judge-verified rows only (120 s table above). Every oracle-counted row earlier in this file is
   **not comparable / not judge-verified** and is kept only as history.
