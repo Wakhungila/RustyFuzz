@@ -328,3 +328,31 @@ Use the generated `satori/runs/<run_id>/jobs/*.rustyfuzz.json` as a machine-read
    untouched -- it still runs and reports results for any operator who has a
    working local install, same as before -- only the CI gate's requirement
    changed.
+7. **Rank report findings by economic impact, not insertion order.** The
+   engine already computed a real, replay-time `EconomicDeltaReport` per
+   finding (`promote_finding_artifact` in `src/engine/promotion.rs`, via
+   `verifier.replay_with_economic_views`), and `ValidationVerdict`
+   (`src/satori/validation/rustyfuzz_runner.rs`) already carried it as
+   `economic_impact` -- but `src/satori/report/markdown.rs`, the
+   human-facing report, still rendered both the "Validated Findings" and
+   "Plausible But Unvalidated" sections in raw insertion order, with the
+   validated section showing only a bare count. Fixed by adding
+   `ranked_by_economic_impact`, `estimated_profit_wei` (parses the decimal
+   `U256` embedded in `EconomicImpact.protocol_delta` as
+   `"estimated_profit=<wei>"`, defaulting to zero on missing/malformed data),
+   and `format_economic_impact`, and rewriting both sections into actual
+   sorted, formatted lists: "Validated Findings (Ranked by Economic Impact)"
+   and "Plausible But Unvalidated Items (Ranked by Economic Impact)".
+   Validated/unvalidated stays the primary tier; economic magnitude ranks
+   within each tier. (Not a Satori-pipeline fix, but it's the report this
+   pipeline produces, so it's noted here too; see
+   [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) item 1.10 for the full
+   writeup and proof.)
+
+Related but outside this file's own scope: a concolic hint soundness audit
+(`src/engine/soundness_audit.rs`) now verifies that `ConcolicSolver`'s
+predictions actually hold on concrete re-execution, closing a real gap where
+nothing checked that beyond a coverage-feedback proxy. This lives in the
+general fuzzing engine, not the Satori semantic-audit pipeline, so it isn't
+listed as a numbered item here; see
+[PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) item 5.5.

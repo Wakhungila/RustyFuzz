@@ -1,15 +1,24 @@
 # PRODUCTION_READINESS.md — current status
 
-Status as of **2026-12-06**, `main` at `5ea77f5`. This is a snapshot of the
+Status as of **2026-12-21**, `main` at `62d094a`. This is a snapshot of the
 capabilities and evidence currently in the repository; benchmark gates are not
 claims of production-target coverage or bounty-grade findings.
 
 ## Verification snapshot
 
 The [2026-12-06 CI run](https://github.com/Wakhungila/RustyFuzz/actions/runs/47620067936)
-completed successfully on this commit. All applicable push jobs passed; the
-PR-only Integration Tests job was skipped as configured. The latest PR run
-before the push also passed.
+completed successfully on the commit this snapshot was originally written
+against. All applicable push jobs passed; the PR-only Integration Tests job
+was skipped as configured. The latest PR run before the push also passed.
+
+Since then, two further rounds of work landed on `main` with their own full
+green CI runs: the economic-impact-ranking work (`73646f1`,
+[run](https://github.com/Wakhungila/RustyFuzz/actions/runs/50723297926)) and
+the concolic hint soundness audit (`62d094a`, merged from the PR branch's
+last commit `4f1ff82`,
+[run](https://github.com/Wakhungila/RustyFuzz/actions/runs/50727169685),
+including the new `Concolic Soundness Regression` job). See 1.10 and 5.5
+below.
 
 The separate documentation-deployment workflow was not triggered by that
 source-only push; its latest recorded run is a failure from 2026-09-25. This
@@ -37,6 +46,7 @@ throughput/determinism checks, and a Daedaluzz subset.
 | 1.7 | Gate-confirmed tier can never be downgraded by evidence attachment (`with_foundry_poc_path` / `with_economic_delta`) | DONE (`6fe97c2`) | proof.rs upgrade-only recomputation |
 | 1.8 | Tri-state predicate discipline (Unknown never promotes) | PRE-EXISTING, verified | audit pass: `eval.rs`/`resolve.rs`/`signal.rs` airtight; every consumer gates on `Outcome::False` only |
 | 1.9 | Digest-bound artifact verification (SHA-256, tamper-detection) | PRE-EXISTING, verified | `verify_record_evidence` tests in `rustyfuzz_runner.rs` |
+| 1.10 | Satori markdown reports rank validated and plausible-but-unvalidated findings by real, replay-time estimated profit instead of raw insertion order (bare counts before) | DONE (`73646f1`) | `src/satori/report/markdown.rs`: `ranked_by_economic_impact`/`estimated_profit_wei`/`format_economic_impact`; engine-side plumbing (`promote_finding_artifact` capturing a real `EconomicDeltaReport` per finding via `replay_with_economic_views`, `ValidationVerdict.economic_impact`) landed first; this closed the remaining report-side gap. `cargo test --release --locked --lib markdown::` — new ranking tests pass |
 
 ## 2. Rediscovery baseline (the honest headline)
 
@@ -75,6 +85,7 @@ throughput/determinism checks, and a Daedaluzz subset.
 | 5.2 | Release throughput profile (LTO, codegen-units, panic strategy) | PRE-EXISTING | `Cargo.toml` build profiles; `RUSTFLAGS="-C target-cpu=native"` documented for local campaigns |
 | 5.3 | Targeted exec/s measurement (350 dev vs 30k tuned claim) | **DONE (278x win via `--compact-fork-state`)** | The per-input `CacheDB::clone` (the remaining bottleneck after the per-tx clone was eliminated) is now fixed: `--compact-fork-state` moves the warm fork state into the Arc-shared `ForkDb` backend once per snapshot, then per-input clones are cheap (empty cache + Arc refcount). Benchmark (`exec_throughput.rs`, warm-50k): 685 → 190,363 execs/sec (277.83x). Default OFF; enable with `--compact-fork-state`. The executor per-tx clone was already eliminated (86x win); both wins are now in place. |
 | 5.4 | SMT-backed concolic | DONE (GAP-3) behind `smt` feature | `z3` crate links system `libz3.so.4`; `solve_path_constraint_smt` in `src/engine/concolic.rs` discharges linear-arithmetic + bitwise + comparison path constraints over 256-bit symbolic calldata/caller/callvalue/storage. Keccak/mappings return `None` (honest ceiling — z3 has no keccak theory). `cargo check --features smt` gates compilation in CI; 5 SMT unit tests pass. Legacy `z3` feature retained as dormant alias for backward compat. |
+| 5.5 | Concolic hint soundness audit: verifies `ConcolicSolver::solve_hint` predictions against concrete re-execution end to end, not just the coverage-feedback proxy `ConcolicHintStats::successful` already used | DONE (`62d094a`) | New `src/engine/soundness_audit.rs` + `tests/concolic_hint_soundness.rs`: a frozen hand-checked corpus plus a deterministic LCG-seeded random branch-program generator, covering both `Waypoint::BranchPath` (a direct tainted condition into `JUMPI`) and tainted `Waypoint::Comparison` — the common `if (x == CONST)` / `if (x < CONST)` shape, which never produces a `BranchPath` because the inspector clears taint on a comparison opcode's own result. Found and fixed 3 real solver bugs in `src/engine/concolic.rs`: Add/Sub expression inversion used `checked_sub`/`checked_add` instead of wrapping mod-2²⁵⁶ arithmetic (EVM wraps); `Caller`/`CallValue` hint targets wider than the applier can represent (>160 bits, or above `MAX_FUZZ_CALL_VALUE_WEI`) were silently truncated into false predictions instead of rejected; a fallback that wrote the desired value straight to the raw taint source when expression-inversion failed produced false "fixes" for non-identity expressions. New CI job `Concolic Soundness Regression`. `cargo test --test concolic_hint_soundness --locked` — 5/5 pass; a 4,000-case randomized sweep (`RUSTYFUZZ_SOLVER_FUZZ_CASES=4000`) — 0 divergences. |
 
 ## 6. Launch gates (run these before announcing)
 
@@ -158,8 +169,12 @@ scripts/verify-release-artifacts.sh              # if cutting a tagged release
   evidence artifacts; reentrancy detectable in replay AND reachable in
   campaign mode via the `--attacker-harness` flag (parameterized attacker);
   SMT-backed concolic path solving behind the `smt` feature (linear-arith +
-  bitwise + comparison over 256-bit symbolic calldata); 5/5 replay-verified
-  regression gate in CI.
+  bitwise + comparison over 256-bit symbolic calldata); concolic hint
+  predictions audited end to end against concrete re-execution, not just a
+  coverage-feedback proxy, with a dedicated CI regression job (5.5); Satori
+  reports rank validated and plausible-but-unvalidated findings by real
+  replay-time economic impact instead of insertion order (1.10); 5/5
+  replay-verified regression gate in CI.
 - **Not claimed**: autonomous cold-start rediscovery on unknown real-world
   targets, parity with ItyFuzz, or a confirmed novel live-protocol finding.
   The 5/5 autonomous result is for curated offline fixtures and counts
