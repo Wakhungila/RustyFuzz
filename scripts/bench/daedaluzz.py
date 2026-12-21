@@ -24,7 +24,7 @@ ap.add_argument('--secs', type=int, default=120)
 ap.add_argument('--seed', type=int, default=1)
 ap.add_argument('--seeds', default='', help='comma list; overrides --seed; reports per-seed and union')
 ap.add_argument('--auto-symseed-budget-secs', type=int, default=120,
-                help='symbolic-execution seeding budget per campaign (0 disables); runs before the fuzz clock')
+                help='symbolic-execution seeding budget per campaign (0 disables); runs alongside the fuzz clock and is capped to --secs')
 ap.add_argument('--judge', default=str(ROOT / 'target/release/replay-judge'))
 ap.add_argument('--output', default=str(ROOT / 'benchmarks/results/daedaluzz/measurement.json'))
 args = ap.parse_args()
@@ -74,7 +74,7 @@ for i in [int(x) for x in args.mazes.split(',')]:
         if args.auto_symseed_budget_secs > 0:
             cmd.extend(['--auto-symseed-budget-secs', str(args.auto_symseed_budget_secs)])
         subprocess.run(cmd, cwd=r, capture_output=True, text=True,
-                       timeout=args.secs + args.auto_symseed_budget_secs + 120,
+                       timeout=args.secs + 120,
                        env={**os.environ, 'RUSTYFUZZ_CAMPAIGN_SHUTDOWN_GRACE_SECS': '0'})
         for f in r.glob('.rustyfuzz/runs/*/inputs/campaign_artifacts/*.json'):
             for fi in json.loads(f.read_text()).get('findings', []):
@@ -82,7 +82,9 @@ for i in [int(x) for x in args.mazes.split(',')]:
                 if m:
                     claimed.add(int(m.group(1)))
         confirmed = set()
-        for inp in r.glob('.rustyfuzz/runs/*/inputs/inputs'):
+        judged_dirs = list(r.glob('.rustyfuzz/runs/*/inputs/inputs'))
+        judged_dirs += [p for p in r.glob('.rustyfuzz/runs/*/inputs/symbolic_seeds') if p.is_dir()]
+        for inp in judged_dirs:
             j = subprocess.run([args.judge, '--fixture', str(d) + '.json', '--invariants', str(d) + '.invariants.json',
                                 '--inputs', str(inp)], capture_output=True, text=True)
             m = re.search(r'ids=\{([^}]*)\}', j.stdout)

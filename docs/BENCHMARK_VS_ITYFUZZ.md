@@ -168,13 +168,13 @@ gate 5/5, replay gate 5/5 with 0 false positives on 10 negative controls.
 ## In-fuzzer symbolic seeding stage (2026-12-21)
 
 The bytecode symbolic executor is now wired into `rusty-fuzz fuzz` as a seeding stage
-(`--auto-symseed-budget-secs N`). It runs once in the launcher before the single-process /
-brokered split, writes seeds under `inputs/symbolic_seeds/`, and both paths import them.
-For mapping-sum invariants (Daedaluzz-style `sum(bN) <= 0`) the stage now picks the
-concrete-state BFS (`explore`), which is parallelized across up to 4 worker processes; the
-symbolic-depth engine is kept for dynamic types, non-target entry points, and general predicates.
-The benchmark script passes the flag (`--auto-symseed-budget-secs`, default 120) and can run
-RustyFuzz alone when `--ityfuzz` is omitted.
+(`--auto-symseed-budget-secs N`). It runs once in the launcher, writes seeds under
+`inputs/symbolic_seeds/`, and both the single-process and brokered paths import them.
+For flag-style mapping-sum invariants (Daedaluzz-style `sum(bN) <= 0`, one full-word key per
+mapping) the stage picks the concrete-state BFS (`explore`), parallelized across up to 4 worker
+processes; the symbolic-depth engine is kept for dynamic types, non-target entry points, and
+other predicates. The benchmark script passes the flag (`--auto-symseed-budget-secs`, default
+120) and can run RustyFuzz alone when `--ityfuzz` is omitted.
 
 Judge-confirmed bugs, mazes 0-4, seed 1, 4-core sandbox. Each maze ran **120 s symbolic seeding,
 then 120 s fuzzing** (about 4 min wall clock per maze):
@@ -194,6 +194,41 @@ same-budget head-to-head: ItyFuzz was not re-run here, and RustyFuzz used 240 s 
 seed (union 21), so the gain comes from the symbolic seeding stage.
 Reproduce: `python3 scripts/bench/daedaluzz.py --daedaluzz <clone> --work <dir> \
   --solcjs-dir <dir> --mazes 0,1,2,3,4 --secs 120 --seed 1 --auto-symseed-budget-secs 120`.
+
+### Shared 120 s clock (2026-12-21)
+
+The stage now runs in the background alongside the fuzz campaign instead of before it. Both use
+one wall-clock budget: `--auto-symseed-budget-secs` is capped to `--duration-secs`. The parallel
+BFS writes each found seed as soon as its level completes (atomic rename); both the single-process
+loop and brokered workers poll the seed directory and execute new seeds through the harness. The
+benchmark counts `replay-judge` confirmed ids from the campaign corpus and from `symbolic_seeds/`.
+
+Maze 0, seed 1, 120 s total:
+
+| run | confirmed |
+|---|---|
+| shared clock, standalone maze 0 | 23 / 43 |
+| shared clock, full-suite run below | 29 / 43 |
+| earlier stage: 120 s seeding then 120 s fuzzing (240 s total) | 31 / 43 |
+
+The two 120 s maze-0 runs differ by 6 bugs (timing-dependent polling and parallel BFS ordering).
+
+Full mazes 0-4, seed 1, 4-core sandbox, **one 120 s wall-clock budget per maze** (seeding and
+fuzzing together):
+
+| maze | bugs | RustyFuzz confirmed | fuzz execs |
+|---|---|---|---|
+| 0 | 43 | 29 | 24,976 |
+| 1 | 40 | 22 | 36,406 |
+| 2 | 45 | 28 | 20,662 |
+| 3 | 41 | 27 | 27,965 |
+| 4 | 41 | 31 | 27,335 |
+| **total** | **210** | **137 (65%)** | |
+
+This is above ItyFuzz's earlier 78/210 and below the earlier 240 s result (145/210). It is still
+not a back-to-back head-to-head: ItyFuzz was not re-run in this session, the symbolic BFS uses up
+to 4 worker processes while ItyFuzz ran on one core, and RustyFuzz's count includes judge-confirmed
+symbolic seeds plus corpus inputs while ItyFuzz's number comes from its typed-bug event.
 
 ## Methodology and caveats (read before quoting any number)
 - Headline = judge-verified rows only (120 s table above). Every oracle-counted row earlier in this file is

@@ -120,29 +120,58 @@ def main():
     caller = int(fx["attacker"], 16)
 
     def mapping_sum_only(doc):
-        """True when every invariant predicate is just `sum(<mapping>) <= 0` (or equivalent).
-        Those are exactly the "some mapped slot became non-zero" conditions the concrete-state
-        BFS (`explore`) watches natively, so the faster BFS can be used instead of the
-        symbolic-depth engine. Any other predicate shape still needs the symbolic engine."""
+        """True only for flag-style mapping predicates: every invariant is exactly
+        `sum(<mapping>) <= 0`, `sum(<mapping>) == 0`, or `sum(<mapping>) < 1`, and that mapping
+        symbol holds one full 256-bit word per key at a single enumerated key. For that shape a
+        nonzero write to the key is equivalent to a predicate violation, which is what the
+        concrete-state BFS (`explore`) watches natively. Multi-key sums (modular wrap can cancel
+        several nonzero entries), packed/offset values, other predicate shapes, and files with no
+        predicate list still need the symbolic-depth engine."""
         invs = doc.get("invariants") if doc else None
         if not invs:
-            return True
+            return False
         syms = doc.get("symbols", {})
         for inv in invs:
             m = re.fullmatch(r"\s*sum\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*"
                              r"(?:<=\s*0|==\s*0|<\s*1)\s*", inv.get("predicate", ""))
-            if not m or syms.get(m.group(1), {}).get("kind") != "mapping":
+            if not m:
+                return False
+            sym = syms.get(m.group(1), {})
+            if sym.get("kind") != "mapping":
+                return False
+            if len(sym.get("keys", [])) != 1:
+                return False
+            if sym.get("offset_bits", 0) != 0 or sym.get("width_bits", 256) != 256:
                 return False
         return True
 
     # The symbolic-depth engine is needed for dynamic types, a non-victim entry point, or
-    # predicates that are more than a mapping-sum watch. Otherwise the concrete-state BFS is
-    # both faster and the engine validated on the Daedaluzz mazes.
+    # predicates that are not flag-style mapping-sum watches. Otherwise the concrete-state BFS
+    # is both faster and the engine validated on the Daedaluzz mazes.
     use_symbolic = bool(a.symbolic_depth) and not (
         watch and entry == victim and mapping_sum_only(inv_doc)
     )
     print(f"entry={entry} funcs/variants={len(widths)} (dynamic-type functions expanded: {dyn_variants}) "
           f"skipped(unsupported params)={skipped} watched={len(watch)} engine={'symbolic' if use_symbolic else 'bfs'}")
+    os.makedirs(a.out, exist_ok=True)
+
+    def dump(seq, name):
+        txs = []
+        for sig, args in seq:
+            data = list(selector(sig) + b"".join(x.to_bytes(32, "big") for x in args))
+            txs.append({"input": data, "caller": fx["attacker"], "to": acct["address"], "value": "0x0", "is_victim": False})
+        final = os.path.join(a.out, name)
+        tmp = final + f".tmp.{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump({"txs": txs, "base_snapshot_id": 0}, f)
+        os.replace(tmp, final)
+
+    dumped = set()
+
+    def stream_found(label, seq):
+        dumped.add(label)
+        dump(seq, f"bug_{label}.json")
+
     if use_symbolic:
         # General invariant predicates (any comparison over `sum(mapping)` / masked `slot` symbols,
         # not just "some mapping entry became non-zero") are only usable in the symbolic-depth mode,
@@ -158,17 +187,12 @@ def main():
                                         code_map=code_map, callee_storage=callee_storage, self_addr=int(entry, 16))
         seen = {}
     else:
-        found, seen, stats = explore(code, widths, 0, init, watch, budget_s=a.budget, caller=caller, jobs=a.jobs)
+        found, seen, stats = explore(code, widths, 0, init, watch, budget_s=a.budget, caller=caller,
+                                     jobs=a.jobs, on_found=stream_found)
 
-    def dump(seq, name):
-        txs = []
-        for sig, args in seq:
-            data = list(selector(sig) + b"".join(x.to_bytes(32, "big") for x in args))
-            txs.append({"input": data, "caller": fx["attacker"], "to": acct["address"], "value": "0x0", "is_victim": False})
-        json.dump({"txs": txs, "base_snapshot_id": 0}, open(os.path.join(a.out, name), "w"))
-
-    os.makedirs(a.out, exist_ok=True)
-    for label, seq in found.items(): dump(seq, f"bug_{label}.json")
+    for label, seq in found.items():
+        if label not in dumped:
+            dump(seq, f"bug_{label}.json")
     n = 0
     if a.emit_states:
         for st, seq in sorted(seen.items(), key=lambda kv: len(kv[1])):

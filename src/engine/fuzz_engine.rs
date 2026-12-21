@@ -343,8 +343,8 @@ use rustyfuzz_engine::events::{CampaignEvent, EventSink};
 // LibAFL 0.15.4 imports.
 use libafl::events::ClientDescription;
 use libafl::prelude::{
-    EventConfig, ExitKind, Fuzzer, InMemoryCorpus, InProcessExecutor, Launcher, SimpleMonitor,
-    StdFuzzer, StdMapObserver, StdMutationalStage, StdState,
+    Evaluator, EventConfig, ExitKind, Fuzzer, InMemoryCorpus, InProcessExecutor, Launcher,
+    SimpleMonitor, StdFuzzer, StdMapObserver, StdMutationalStage, StdState,
 };
 use libafl::{HasFeedback, HasScheduler};
 use libafl_bolts::ownedref::OwnedMutSlice;
@@ -413,10 +413,7 @@ fn log_bounded_campaign_progress(
     *last_report = Instant::now();
 }
 
-/// Load every root-based `EvmInput` JSON in `dir` (sorted, `.meta.json` skipped).
-/// Unparseable files and snapshot-based inputs are rejected loudly: a silently
-/// ignored seed would make a "seeded" campaign indistinguishable from an unseeded one.
-pub fn load_seed_inputs_dir(dir: &std::path::Path) -> anyhow::Result<Vec<EvmInput>> {
+fn seed_input_paths(dir: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
     let mut paths: Vec<_> = std::fs::read_dir(dir)
         .with_context(|| format!("reading seed input dir {}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -426,24 +423,97 @@ pub fn load_seed_inputs_dir(dir: &std::path::Path) -> anyhow::Result<Vec<EvmInpu
         })
         .collect();
     paths.sort();
+    Ok(paths)
+}
+
+fn parse_seed_input_file(p: &std::path::Path) -> anyhow::Result<EvmInput> {
+    let input: EvmInput = serde_json::from_slice(&std::fs::read(p)?)
+        .with_context(|| format!("parsing seed input {}", p.display()))?;
+    anyhow::ensure!(
+        input.base_snapshot_id == 0,
+        "seed input {} is snapshot-based (base_snapshot_id={}); only root-based inputs can be imported",
+        p.display(),
+        input.base_snapshot_id
+    );
+    anyhow::ensure!(
+        !input.txs.is_empty(),
+        "seed input {} has no transactions",
+        p.display()
+    );
+    Ok(input)
+}
+
+fn load_seed_inputs_dir_tracked(
+    dir: &std::path::Path,
+) -> anyhow::Result<(Vec<EvmInput>, HashSet<std::path::PathBuf>)> {
+    let paths = seed_input_paths(dir)?;
     let mut out = Vec::new();
-    for p in paths {
-        let input: EvmInput = serde_json::from_slice(&std::fs::read(&p)?)
-            .with_context(|| format!("parsing seed input {}", p.display()))?;
-        anyhow::ensure!(
-            input.base_snapshot_id == 0,
-            "seed input {} is snapshot-based (base_snapshot_id={}); only root-based inputs can be imported",
-            p.display(),
-            input.base_snapshot_id
-        );
-        anyhow::ensure!(
-            !input.txs.is_empty(),
-            "seed input {} has no transactions",
-            p.display()
-        );
-        out.push(input);
+    for p in &paths {
+        out.push(parse_seed_input_file(p)?);
     }
-    Ok(out)
+    Ok((out, paths.into_iter().collect()))
+}
+
+/// Load every root-based `EvmInput` JSON in `dir` (sorted, `.meta.json` skipped).
+/// Unparseable files and snapshot-based inputs are rejected loudly: a silently
+/// ignored seed would make a "seeded" campaign indistinguishable from an unseeded one.
+pub fn load_seed_inputs_dir(dir: &std::path::Path) -> anyhow::Result<Vec<EvmInput>> {
+    Ok(load_seed_inputs_dir_tracked(dir)?.0)
+}
+
+/// Polls a seed directory for new JSON files written while the campaign is running.
+/// Startup imports stay fail-loud (`load_seed_inputs_dir`); files that appear later come from
+/// the best-effort auto-symseed process, so an unreadable file is logged and skipped.
+struct SeedInputPoller {
+    dir: Option<std::path::PathBuf>,
+    seen: HashSet<std::path::PathBuf>,
+    last_poll: Option<Instant>,
+}
+
+impl SeedInputPoller {
+    fn new(dir: Option<&str>, seen: HashSet<std::path::PathBuf>) -> Self {
+        Self {
+            dir: dir.map(std::path::PathBuf::from),
+            seen,
+            last_poll: None,
+        }
+    }
+
+    fn poll(&mut self) -> Vec<EvmInput> {
+        let Some(dir) = self.dir.as_deref() else {
+            return Vec::new();
+        };
+        if self
+            .last_poll
+            .is_some_and(|last| last.elapsed() < Duration::from_millis(500))
+        {
+            return Vec::new();
+        }
+        self.last_poll = Some(Instant::now());
+        let paths = match seed_input_paths(dir) {
+            Ok(paths) => paths,
+            Err(err) => {
+                if dir.exists() {
+                    log::warn!("seed poller: cannot scan {}: {err:#}", dir.display());
+                }
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for path in paths {
+            if !self.seen.insert(path.clone()) {
+                continue;
+            }
+            match parse_seed_input_file(&path) {
+                Ok(input) => out.push(input),
+                Err(err) => log::warn!(
+                    "seed poller: skipping invalid seed {}: {err:#}",
+                    path.display()
+                ),
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -474,13 +544,13 @@ pub struct Config {
     /// campaign starts with an empty corpus.
     pub seed_inputs_dir: Option<String>,
     /// When set (and `seed_inputs_dir` is not already given explicitly), and `fixture_path` +
-    /// `abi_path` are both present, automatically runs `scripts/bench/symexec/symseed.py`
-    /// (budgeted for this many wall-clock seconds) before the campaign starts and imports
-    /// whatever seed inputs it produces -- the same seeds a user would otherwise have to
-    /// generate by hand and pass via `seed_inputs_dir`. Best-effort: a missing `python3`, a
-    /// missing/unreachable script, a nonzero exit, or the budget running out all degrade to
-    /// "no auto-generated seeds" with a logged warning, never a campaign failure -- this stage
-    /// is a head start, not a dependency.
+    /// `abi_path` are both present, runs `scripts/bench/symexec/symseed.py` in the background
+    /// alongside the campaign (for up to this many wall-clock seconds, capped to `duration_secs`
+    /// when set) and polls the seed directory it writes into the corpus -- the same seeds a user
+    /// would otherwise have to generate by hand and pass via `seed_inputs_dir`. Best-effort: a
+    /// missing `python3`, a missing/unreachable script, a nonzero exit, or the budget running out
+    /// all degrade to "no auto-generated seeds" with a logged warning, never a campaign failure
+    /// -- this stage is a head start, not a dependency.
     pub auto_symseed_budget_secs: Option<u64>,
     /// A bootstrapped Foundry project (`--foundry-project`): the state after the
     /// test contract's constructor and `setUp()` ran, plus the `invariant_*`
@@ -744,14 +814,94 @@ fn resolve_symseed_script() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Runs the auto-symseed pre-fuzz stage: best-effort, never fails the campaign.
+/// Background `symseed.py` process for the auto-symseed stage.
 ///
-/// Returns the temp directory holding whatever seed inputs `symseed.py` produced, or `None` if
-/// the stage didn't run or didn't produce anything (missing script/interpreter, nonzero exit,
-/// timeout, or an empty/unparseable output directory are all logged at `warn!` and treated the
-/// same as "no auto-generated seeds this run" -- the campaign proceeds exactly as it would if
-/// `auto_symseed_budget_secs` had never been set).
-async fn run_auto_symseed(config: &Config, budget_secs: u64) -> Option<std::path::PathBuf> {
+/// The symbolic executor runs alongside the fuzz campaign on the same wall-clock budget, not
+/// before it. Seeds are written into `<corpus_dir>/symbolic_seeds` (kept with the run as
+/// provenance) as they are found, and workers poll that directory during the fuzz loop.
+/// Failure is best-effort: a missing script/interpreter or a nonzero exit never fails the
+/// campaign; the stage just contributes no seeds.
+struct AutoSymseedProcess {
+    child: Option<std::process::Child>,
+    owner_pid: u32,
+    out_dir: std::path::PathBuf,
+    log_path: std::path::PathBuf,
+}
+
+impl AutoSymseedProcess {
+    fn log_tail(log_path: &std::path::Path, max_chars: usize) -> String {
+        let text = std::fs::read_to_string(log_path).unwrap_or_default();
+        let trimmed = text.trim();
+        let tail: String = trimmed
+            .chars()
+            .rev()
+            .take(max_chars)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        tail.trim().to_string()
+    }
+
+    fn finish(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if self.owner_pid != std::process::id() {
+            return;
+        }
+        let status = match child.try_wait() {
+            Ok(Some(status)) => Some(status),
+            _ => {
+                // The campaign clock is over; stop the background seeder and its pool.
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = child.kill();
+                }
+                let status = child.wait().ok();
+                log::info!("auto-symseed: stopped background symseed.py at the end of the clock");
+                status
+            }
+        };
+        let log_text = std::fs::read_to_string(&self.log_path).unwrap_or_default();
+        let summary = log_text
+            .lines()
+            .rev()
+            .find(|line| line.trim_start().starts_with("SYMSEED"));
+        match summary {
+            Some(line) => log::info!("auto-symseed: {}", line.trim()),
+            None => {
+                let tail = Self::log_tail(&self.log_path, 800);
+                if !tail.is_empty() {
+                    log::info!("auto-symseed: symseed.py output tail: {tail}");
+                }
+            }
+        }
+        if status.is_some_and(|status| !status.success()) {
+            log::warn!(
+                "auto-symseed: symseed.py did not exit cleanly ({}); seeds written so far stay in {}",
+                status.unwrap(),
+                self.out_dir.display()
+            );
+        }
+    }
+}
+
+impl Drop for AutoSymseedProcess {
+    fn drop(&mut self) {
+        if self.owner_pid == std::process::id() {
+            self.finish();
+        }
+    }
+}
+
+/// Starts `symseed.py` in the background and returns its handle, or `None` when the stage cannot
+/// run (missing fixture/abi pair, missing script, or spawn failure).
+fn spawn_auto_symseed(config: &Config, budget_secs: u64) -> Option<AutoSymseedProcess> {
     let (Some(fixture), Some(abi)) = (config.fixture_path.as_deref(), config.abi_path.as_deref())
     else {
         log::debug!(
@@ -768,9 +918,9 @@ async fn run_auto_symseed(config: &Config, budget_secs: u64) -> Option<std::path
         );
         return None;
     };
-    // Keep the generated seeds inside the campaign corpus so both the single-process and the
-    // brokered worker paths can import them from the same place, and so the run keeps them as
-    // provenance. Clear any stale directory from an earlier attempt first.
+    // Seeds stay inside the campaign corpus so both the single-process and brokered worker paths
+    // can poll the same directory, and so the run keeps them as provenance. Clear stale files
+    // from an earlier attempt first.
     let out_dir = std::path::Path::new(&config.corpus_dir).join("symbolic_seeds");
     if out_dir.exists() {
         if let Err(err) = std::fs::remove_dir_all(&out_dir) {
@@ -782,12 +932,27 @@ async fn run_auto_symseed(config: &Config, budget_secs: u64) -> Option<std::path
         log::warn!("auto-symseed: could not create output dir {out_dir:?}: {err:#}; skipping");
         return None;
     }
+    let log_path = std::path::Path::new(&config.corpus_dir).join("symbolic_seeds.log");
+    let log_file = match std::fs::File::create(&log_path) {
+        Ok(file) => file,
+        Err(err) => {
+            log::warn!("auto-symseed: could not create log {log_path:?}: {err:#}; skipping");
+            return None;
+        }
+    };
+    let log_file_err = match log_file.try_clone() {
+        Ok(file) => file,
+        Err(err) => {
+            log::warn!("auto-symseed: could not duplicate log handle: {err:#}; skipping");
+            return None;
+        }
+    };
     // The script runs from the campaign working directory, while the user's --fixture/--abi/
     // --invariants paths may be relative to their own cwd; resolve them before spawning so a
     // relative path never turns into "file not found" inside the seeding subprocess.
     let abs =
         |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
-    let mut command = tokio::process::Command::new("python3");
+    let mut command = std::process::Command::new("python3");
     command
         .arg(&script)
         .arg("--fixture")
@@ -801,16 +966,21 @@ async fn run_auto_symseed(config: &Config, budget_secs: u64) -> Option<std::path
         .arg("--symbolic-depth")
         .arg("2")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_file_err));
     if let Some(invariants) = config.predicate_invariants.as_deref() {
         command.arg("--invariants").arg(abs(invariants));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     log::info!(
-        "auto-symseed: running symseed.py (budget {budget_secs}s) against fixture={fixture} \
-         abi={abi} -> {out_dir:?}"
+        "auto-symseed: running symseed.py alongside the fuzz campaign (budget {budget_secs}s) \
+         against fixture={fixture} abi={abi} -> {out_dir:?}"
     );
-    let spawned = match command.spawn() {
+    let child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
             log::warn!(
@@ -821,53 +991,12 @@ async fn run_auto_symseed(config: &Config, budget_secs: u64) -> Option<std::path
             return None;
         }
     };
-    // A generous grace period over the script's own --budget: symseed.py is expected to respect
-    // its own budget internally, this is only a backstop against it hanging outright (e.g. z3
-    // itself wedging on a pathological query the script's own timeout doesn't cover).
-    let grace = std::time::Duration::from_secs(budget_secs.saturating_add(30));
-    let output = match tokio::time::timeout(grace, spawned.wait_with_output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(err)) => {
-            log::warn!("auto-symseed: python3 process error ({err:#}); continuing without auto-generated seeds");
-            let _ = std::fs::remove_dir_all(&out_dir);
-            return None;
-        }
-        Err(_) => {
-            log::warn!(
-                "auto-symseed: symseed.py did not finish within its budget + {}s grace period; \
-                 continuing without auto-generated seeds",
-                30
-            );
-            let _ = std::fs::remove_dir_all(&out_dir);
-            return None;
-        }
-    };
-    if !output.status.success() {
-        log::warn!(
-            "auto-symseed: symseed.py exited with {}; stderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        let _ = std::fs::remove_dir_all(&out_dir);
-        return None;
-    }
-    let has_seeds = std::fs::read_dir(&out_dir)
-        .map(|mut entries| entries.any(|e| e.is_ok()))
-        .unwrap_or(false);
-    if !has_seeds {
-        log::info!(
-            "auto-symseed: symseed.py ran successfully but found no violating/seed states within \
-             budget; continuing without auto-generated seeds. stdout: {}",
-            String::from_utf8_lossy(&output.stdout).trim()
-        );
-        let _ = std::fs::remove_dir_all(&out_dir);
-        return None;
-    }
-    log::info!(
-        "auto-symseed: symseed.py produced seed inputs in {out_dir:?}. stdout: {}",
-        String::from_utf8_lossy(&output.stdout).trim()
-    );
-    Some(out_dir)
+    Some(AutoSymseedProcess {
+        child: Some(child),
+        owner_pid: std::process::id(),
+        out_dir,
+        log_path,
+    })
 }
 
 fn optional_file_digest(path: Option<&str>) -> anyhow::Result<Option<String>> {
@@ -1350,10 +1479,11 @@ async fn run_fuzz_campaign_with_cancellation_inner(
     } else {
         super::checkpoint::CheckpointSession::open(&config)?
     };
-    // Run the bytecode symbolic executor once, before the single-process / brokered split, so
-    // every worker imports the same solved seed inputs instead of each worker running its own
-    // solver (or, as before, the brokered path ignoring the stage completely). Skipped on a
-    // resumed checkpoint: the corpus already holds the seeds from the earlier run.
+    // Start the bytecode symbolic executor once, alongside the fuzz campaign, so both share the
+    // same wall-clock budget (capped to `duration_secs` when set). Every worker polls the same
+    // seed directory instead of each worker running its own solver. Skipped on a resumed
+    // checkpoint: the corpus already holds the seeds from the earlier run.
+    let mut auto_symseed: Option<AutoSymseedProcess> = None;
     if config.seed_inputs_dir.is_none()
         && checkpoint_session
             .as_ref()
@@ -1361,8 +1491,12 @@ async fn run_fuzz_campaign_with_cancellation_inner(
             .is_none()
     {
         if let Some(budget) = config.auto_symseed_budget_secs {
-            if let Some(dir) = run_auto_symseed(&config, budget).await {
-                config.seed_inputs_dir = Some(dir.display().to_string());
+            let budget = config
+                .duration_secs
+                .map_or(budget, |duration| budget.min(duration));
+            if let Some(handle) = spawn_auto_symseed(&config, budget) {
+                config.seed_inputs_dir = Some(handle.out_dir.display().to_string());
+                auto_symseed = Some(handle);
             }
         }
     }
@@ -1677,6 +1811,9 @@ async fn run_fuzz_campaign_with_cancellation_inner(
             },
         )
         .await;
+        if let Some(handle) = auto_symseed.as_mut() {
+            handle.finish();
+        }
         result?;
         if cancellation
             .as_ref()
@@ -1999,6 +2136,14 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                     .expect("Failed to initialize State")
                 });
 
+                let mut seen_seed_paths: HashSet<std::path::PathBuf> = HashSet::new();
+                if state.corpus().count() != 0 {
+                    if let Some(dir) = config.seed_inputs_dir.as_deref() {
+                        if let Ok(paths) = seed_input_paths(std::path::Path::new(dir)) {
+                            seen_seed_paths.extend(paths);
+                        }
+                    }
+                }
                 if state.corpus().count() == 0 {
                     let mut inserted_seed_count = 0usize;
                     let mut mainnet_seed_count = 0usize;
@@ -2040,13 +2185,17 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                         }
                     }
 
-                    // Symbolic-execution seeds (`--seed-inputs`, or the auto-symseed stage run
-                    // by the launcher before workers start). Every worker imports the same set
-                    // into its own corpus; invalid seeds fail startup loudly, matching the
-                    // single-process path rather than silently starting unseeded.
+                    // Symbolic-execution seeds (`--seed-inputs`, or seeds already present from
+                    // the auto-symseed stage). Every worker imports the same set into its own
+                    // corpus; invalid seeds fail startup loudly, matching the single-process
+                    // path rather than silently starting unseeded. Seeds written later by the
+                    // background auto-symseed process are polled into the corpus in the loop.
                     if let Some(dir) = config.seed_inputs_dir.as_deref() {
-                        let loaded = load_seed_inputs_dir(std::path::Path::new(dir))
-                            .map_err(|err| libafl::Error::unknown(format!("seed inputs: {err:#}")))?;
+                        let (loaded, paths) = load_seed_inputs_dir_tracked(
+                            std::path::Path::new(dir),
+                        )
+                        .map_err(|err| libafl::Error::unknown(format!("seed inputs: {err:#}")))?;
+                        seen_seed_paths = paths;
                         if !loaded.is_empty() {
                             log::info!("Imported {} seed input(s) from `{}`", loaded.len(), dir);
                             for input in loaded {
@@ -3087,6 +3236,10 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                         HasScheduler::<EvmInput, EvmCampaignState>::scheduler(&fuzzer),
                     )?;
                 }
+                let mut seed_poller = SeedInputPoller::new(
+                    config.seed_inputs_dir.as_deref(),
+                    std::mem::take(&mut seen_seed_paths),
+                );
                 if config.max_execs.is_some() || config.duration_secs.is_some() {
                     log::info!(
                         "Running hard-bounded brokered campaign: max_execs={:?}, duration_secs={:?}, worker_budget={:?}",
@@ -3102,6 +3255,12 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                      {
                          let _ =
                              fuzzer.fuzz_one(&mut stages, &mut executor, &mut state, &mut manager)?;
+                        for input in seed_poller.poll() {
+                            match fuzzer.add_input(&mut state, &mut executor, &mut manager, input) {
+                                Ok(_) => log::info!("Imported a new symbolic seed input during the campaign"),
+                                Err(err) => log::warn!("failed to import new symbolic seed input: {err}"),
+                            }
+                        }
                         if let Some(session) = checkpoint_session.as_mut() {
                             if session.due(budget.reserved()) || budget.exhausted() {
                                 publish_checkpoint(
@@ -3134,6 +3293,12 @@ async fn run_fuzz_campaign_with_cancellation_inner(
                              &mut state,
                              &mut manager,
                          )?;
+                        for input in seed_poller.poll() {
+                            match fuzzer.add_input(&mut state, &mut executor, &mut manager, input) {
+                                Ok(_) => log::info!("Imported a new symbolic seed input during the campaign"),
+                                Err(err) => log::warn!("failed to import new symbolic seed input: {err}"),
+                            }
+                        }
                                                 if let Some(session) = checkpoint_session.as_mut() {
                             if session.due(budget.reserved()) {
                                 publish_checkpoint(
@@ -3255,6 +3420,9 @@ async fn run_fuzz_campaign_with_cancellation_inner(
             }
         }
     };
+    if let Some(handle) = auto_symseed.as_mut() {
+        handle.finish();
+    }
     result?;
     if cancellation
         .as_ref()
@@ -3611,6 +3779,14 @@ async fn run_single_process_campaign(
     let mut direct_seed_inputs = Vec::new();
     let mut required_replay_inputs = Vec::new();
     let mut imported_seed_inputs: Vec<EvmInput> = Vec::new();
+    let mut seen_seed_paths: HashSet<std::path::PathBuf> = HashSet::new();
+    if state.corpus().count() != 0 {
+        if let Some(dir) = config.seed_inputs_dir.as_deref() {
+            if let Ok(paths) = seed_input_paths(std::path::Path::new(dir)) {
+                seen_seed_paths.extend(paths);
+            }
+        }
+    }
     if state.corpus().count() == 0 {
         let mut inserted_seed_count = 0usize;
         let mut mainnet_seed_count = 0usize;
@@ -3649,9 +3825,11 @@ async fn run_single_process_campaign(
         }
 
         // `seed_inputs_dir` was resolved before the split (explicitly, or by the auto-symseed
-        // stage above), so the same directory is imported here and by every brokered worker.
+        // stage), so the same directory is imported here and by every brokered worker. Seeds
+        // written later by the background auto-symseed process are polled in during the loop.
         if let Some(dir) = config.seed_inputs_dir.clone() {
-            let loaded = load_seed_inputs_dir(std::path::Path::new(&dir))?;
+            let (loaded, paths) = load_seed_inputs_dir_tracked(std::path::Path::new(&dir))?;
+            seen_seed_paths = paths;
             log::info!("Imported {} seed input(s) from `{}`", loaded.len(), dir);
             for input in loaded {
                 imported_seed_inputs.push(input.clone());
@@ -4660,6 +4838,10 @@ async fn run_single_process_campaign(
         session.publish(&saved, ids, coverage, resumed)?;
     }
 
+    let mut seed_poller = SeedInputPoller::new(
+        config.seed_inputs_dir.as_deref(),
+        std::mem::take(&mut seen_seed_paths),
+    );
     if config.max_execs.is_some() || config.duration_secs.is_some() {
         log::info!(
             "Running mutational hard-bounded single-process campaign: max_execs={:?}, duration_secs={:?}, seed_pool={}, corpus_size={}",
@@ -4684,6 +4866,12 @@ async fn run_single_process_campaign(
         {
             let _ = fuzzer.fuzz_one(&mut stages, &mut executor, &mut state, &mut manager)?;
             reconcile_snapshot_pins(&state, &snapshot_corpus)?;
+            for input in seed_poller.poll() {
+                match fuzzer.add_input(&mut state, &mut executor, &mut manager, input) {
+                    Ok(_) => log::info!("Imported a new symbolic seed input during the campaign"),
+                    Err(err) => log::warn!("failed to import new symbolic seed input: {err}"),
+                }
+            }
             if let Some(session) = checkpoint_session.as_mut() {
                 if session.due(budget.reserved()) || budget.exhausted() {
                     let (saved, ids, coverage) = capture(
@@ -4778,6 +4966,12 @@ async fn run_single_process_campaign(
             }
             fuzzer.fuzz_one(&mut stages, &mut executor, &mut state, &mut manager)?;
             reconcile_snapshot_pins(&state, &snapshot_corpus)?;
+            for input in seed_poller.poll() {
+                match fuzzer.add_input(&mut state, &mut executor, &mut manager, input) {
+                    Ok(_) => log::info!("Imported a new symbolic seed input during the campaign"),
+                    Err(err) => log::warn!("failed to import new symbolic seed input: {err}"),
+                }
+            }
             if session.due(budget.reserved()) {
                 let (saved, ids, coverage) = capture(
                     &state,
@@ -4793,6 +4987,12 @@ async fn run_single_process_campaign(
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
             fuzzer.fuzz_one(&mut stages, &mut executor, &mut state, &mut manager)?;
+            for input in seed_poller.poll() {
+                match fuzzer.add_input(&mut state, &mut executor, &mut manager, input) {
+                    Ok(_) => log::info!("Imported a new symbolic seed input during the campaign"),
+                    Err(err) => log::warn!("failed to import new symbolic seed input: {err}"),
+                }
+            }
         }
     }
 
@@ -6943,6 +7143,112 @@ mod tests {
             "multi-worker campaigns must not use the shared base checkpoint"
         );
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn brokered_seed_import_worker() {
+        let Some(root) = std::env::var_os("RUSTYFUZZ_BROKERED_SEED_IMPORT_TEST") else {
+            return;
+        };
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .try_init();
+        let root = PathBuf::from(root);
+        let mut config = multi_worker_checkpoint_config(&root, false);
+        config.hardened_defi.checkpoint = None;
+        config.seed_inputs_dir = Some(root.join("seeds").display().to_string());
+        config.campaign_id = Some("brokered-seed-import".into());
+        config.max_execs = Some(2);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_fuzz_campaign_with_cancellation_inner(config, None))
+            .unwrap();
+    }
+
+    #[test]
+    fn brokered_workers_import_seed_inputs() {
+        if std::env::var_os("RUSTYFUZZ_SKIP_ASAN_FORK_TEST").is_some()
+            || std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(1)
+                < 2
+        {
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("rustyfuzz-brokered-seed-import-{}", Uuid::new_v4()));
+        let seeds_dir = root.join("seeds");
+        fs::create_dir_all(&seeds_dir).unwrap();
+        let input = seed_input(Address::repeat_byte(0x11), Address::repeat_byte(0x13));
+        fs::write(
+            seeds_dir.join("seed0.json"),
+            serde_json::to_vec_pretty(&input).unwrap(),
+        )
+        .unwrap();
+        let log_path = root.join("campaign.log");
+        let log = File::create(&log_path).unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "engine::fuzz_engine::tests::brokered_seed_import_worker",
+                "--nocapture",
+            ])
+            .current_dir(&root)
+            .env("RUSTYFUZZ_BROKERED_SEED_IMPORT_TEST", &root)
+            .env("RUSTYFUZZ_CORES", "0-1")
+            .env("LIBAFL_CORES", "0-1")
+            .env("RUSTYFUZZ_CAMPAIGN_SHUTDOWN_GRACE_SECS", "0")
+            .env("RUSTYFUZZ_GIT_REV", "brokered-seed-import-test")
+            .env("RUSTYFUZZ_SOURCE_DIRTY", "clean")
+            .env("RUSTYFUZZ_SOURCE_DIFF_SHA256", "unknown")
+            .env(
+                "RUSTYFUZZ_BINARY_SHA256",
+                format!("sha256:{}", "ab".repeat(32)),
+            )
+            .stdout(std::process::Stdio::from(log.try_clone().unwrap()))
+            .stderr(std::process::Stdio::from(log));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: setpgid is async-signal-safe and only runs in the child.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.wait();
+                let log_text = fs::read_to_string(&log_path).unwrap_or_default();
+                let _ = fs::remove_dir_all(&root);
+                panic!("brokered seed-import campaign timed out: {log_text}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let output = fs::read_to_string(&log_path).unwrap_or_default();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            status.success(),
+            "brokered seed-import campaign failed: {output}"
+        );
+        let imports = output.matches("Imported 1 seed input(s) from").count();
+        assert!(
+            imports >= 2,
+            "expected both brokered workers to import the seed (saw {imports}): {output}"
+        );
     }
 
     #[test]

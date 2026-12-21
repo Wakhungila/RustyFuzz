@@ -610,7 +610,7 @@ def _bfs_state(task):
 
 
 def explore(code, sigs, nargs, init_store, watch, max_states=100000, max_frontier=40, budget_s=600,
-            caller=int('13' * 20, 16), log=print, jobs=None):
+            caller=int('13' * 20, 16), log=print, jobs=None, on_found=None):
     """BFS over concrete storage states.
 
     sigs: list of signatures (each takes `nargs` words) or {sig: nargs}.
@@ -620,6 +620,8 @@ def explore(code, sigs, nargs, init_store, watch, max_states=100000, max_frontie
 
     `jobs`: worker processes for exploring one frontier level in parallel (default: up to 4).
     Results are merged in task order, so the generated sequences do not depend on timing.
+    `on_found(label, seq)`: optional callback called as soon as a label is found in the parent,
+    so long runs can write seeds while the search is still running.
     """
     if jobs is None:
         jobs = min(4, os.cpu_count() or 1)
@@ -660,7 +662,10 @@ def explore(code, sigs, nargs, init_store, watch, max_states=100000, max_frontie
                         reasons[reason] = reasons.get(reason, 0) + count
                     for lab, args in rec["found"]:
                         if lab not in found:
-                            found[lab] = seq_base + [(rec["sig"], args)]
+                            seq = seq_base + [(rec["sig"], args)]
+                            found[lab] = seq
+                            if on_found is not None:
+                                on_found(lab, seq)
                     for new, args in rec["outcomes"]:
                         if new not in seen:
                             seen[new] = seq_base + [(rec["sig"], args)]
