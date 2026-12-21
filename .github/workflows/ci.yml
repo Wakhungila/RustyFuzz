@@ -300,6 +300,26 @@ jobs:
             benchmarks/results/autonomous-smoke/
             benchmarks/results/daedaluzz-subset/
 
+  # Concolic soundness gate: checks the solver's own predictions, not detection
+  # accuracy. For each BranchPath and tainted Comparison waypoint that the
+  # inspector records, the audit solves a hint, applies it with the campaign
+  # applier (apply_concolic_hint), re-executes the transaction concretely and
+  # requires the branch direction or comparison result at that pc to go the
+  # other way, as predicted. It runs a frozen corpus of hand-checked programs
+  # plus deterministic random branch-shaped bytecode (tests/concolic_hint_soundness.rs).
+  # This is separate from the Executable Oracle, Replay Regression and
+  # Autonomous Rediscovery gates, which test detection, not solver correctness.
+  concolic-soundness:
+    name: Concolic Soundness Regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: 1.97.1
+      - name: Run concolic hint soundness audit
+        run: cargo test --test concolic_hint_soundness --locked -- --nocapture
+
   # Satori external-analyzer cross-validation (roadmap item 4). Slither and
   # Foundry cross-validation deliberately refuse to run at all inside
   # src/satori/containment.rs's sandbox without bubblewrap present -- a real

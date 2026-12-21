@@ -1676,7 +1676,7 @@ fn selector_for_function_name(name: &str) -> Option<[u8; 4]> {
     Some(selector)
 }
 
-fn apply_concolic_hint(
+pub(crate) fn apply_concolic_hint(
     tx: &mut SingletonTx,
     hint: &crate::engine::concolic::ConcolicHint,
     parameter_types: Option<&[DynSolType]>,
@@ -1711,7 +1711,7 @@ fn apply_concolic_hint(
     }
 }
 
-fn abi_hint_offset(
+pub(crate) fn abi_hint_offset(
     calldata: &[u8],
     offset: usize,
     parameter_types: Option<&[DynSolType]>,
