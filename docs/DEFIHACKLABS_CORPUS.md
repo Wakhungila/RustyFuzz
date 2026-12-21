@@ -98,3 +98,32 @@ Per the prioritized roadmap this scoping work came out of:
   rate into a per-bug-class breakdown.
 - Consider periodic (e.g. weekly, not per-PR) scheduled execution once RPC access exists, with
   results tracked over time rather than gating any single PR.
+
+## First pilot run (2026-12-21)
+
+Archive RPC was available for Ethereum mainnet and BSC (an Alchemy key already in
+the environment; no key is stored in the repo). The sweep runner did not write a
+`config.toml` in each campaign's working directory, so every `rusty-fuzz fuzz`
+call failed at once with "No such file or directory"; the runner now writes one,
+like `validate_autonomous_discovery.py` does.
+
+Pilot command (one chain at a time, same env vars as above):
+
+```
+python3 scripts/validate_defihacklabs_rediscovery.py --chain mainnet --limit 5 \
+  --duration-secs 30 --max-execs 2500 --auto-symseed-budget-secs 0 \
+  --output benchmarks/results/defihacklabs-rediscovery/mainnet
+python3 scripts/validate_defihacklabs_rediscovery.py --chain bsc --limit 5 \
+  --duration-secs 30 --max-execs 2500 --auto-symseed-budget-secs 0 \
+  --output benchmarks/results/defihacklabs-rediscovery/bsc
+```
+
+Result: 10 incidents run (5 mainnet, 5 BSC), all 10 campaigns exited 0, 0
+findings. These are the first five resolved incidents per chain in manifest
+order (mainnet: SmartMesh, SpankChain, bzx, Yearn yDAI, Popsicle; BSC: five BSC
+incidents in manifest order). The budget was deliberately small (30 s, 2,500
+executions, no ABI, no invariants, no symbolic seeding; `--auto-symseed` needs
+an invariant file to watch, so it was off). This is a tooling baseline, not a
+rediscovery rate. The full 401-incident sweep was not run: at the script's
+default 180 s per incident it is about 20 hours, and the other chains (Base,
+Arbitrum, Polygon, etc.) still have no archive RPC configured.

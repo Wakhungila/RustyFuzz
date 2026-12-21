@@ -1,8 +1,12 @@
 # PRODUCTION_READINESS.md — current status
 
-Status as of **2026-12-06**, `main` at `5ea77f5`. This is a snapshot of the
-capabilities and evidence currently in the repository; benchmark gates are not
-claims of production-target coverage or bounty-grade findings.
+Status as of **2026-12-21**. The last CI run recorded in this file is the
+2026-12-06 run on `main` at `5ea77f5`; the later work below (symbolic seeding
+stage, five-seed Daedaluzz run, template invariants, DeFiHackLabs pilot) is on
+branch `freebuff/d10f1c8122cd81290b73029f` and has not yet been through that CI
+workflow. This is a snapshot of the capabilities and evidence currently in the
+repository; benchmark gates are not claims of production-target coverage or
+bounty-grade findings.
 
 ## Verification snapshot
 
@@ -49,6 +53,11 @@ throughput/determinism checks, and a Daedaluzz subset.
 | 2.5 | Historical `mainnet_fork` cases (Audius 2022, Euler 2023) | **BLOCKED — needs one-time RPC capture** | Audius capture lacks token/WETH balance-mapping slots; Euler has no capture at block 16817995. Re-capture with extended slot manifest, then add typed predicates; the gate already fails any discovery claim without one. ROADMAP until captures exist |
 | 2.6 | Baseline report updated honestly | DONE | `docs/backtest/BASELINE_REPORT.md` header |
 | 2.7 | **Autonomous fixture detection without replaying authored exploit transactions** | **5/5 in the 2026-12-06 CI run; limited fixture evidence** | `scripts/validate_autonomous_discovery.py` runs the fuzzer against five offline fixtures with a 6,000-execution / 30-second campaign budget and a 15-second symbolic-seeding allowance. It supplies curated fixture bytecode, ABI, invariants where applicable, and an attacker harness. The gate counts target-matched finding records; it does not require each result to satisfy the confirmation gate, minimization, or Foundry-PoC criteria. This is a useful autonomous-search regression result, not proof of 5 confirmed vulnerabilities or cold-start performance on unknown contracts. |
+
+| 2.8 | In-fuzzer symbolic seeding stage (`--auto-symseed-budget-secs`): background bytecode symbolic execution runs alongside the fuzz campaign on one shared wall-clock budget | DONE (`8348588`, `f98ee9e`) | `scripts/bench/symexec/symseed.py`; judge-confirmed seeds imported by single-process and brokered paths. Five-seed same-core Daedaluzz: RustyFuzz mean 90.4/210 vs ItyFuzz mean 78.2/210 (gap +12.2, 95% CI +5.3 to +19.1); RustyFuzz wins total in 5/5 paired runs, loses maze 0 in 5/5. Single synthetic benchmark, not real-target evidence. See [BENCHMARK_VS_ITYFUZZ.md](BENCHMARK_VS_ITYFUZZ.md) |
+| 2.9 | Template invariant generation for common patterns (ERC-20 accounting, access control, proxy upgradeability, reserve product) from ABI + solc storage layout + fixture state | DONE (scripts only; no hand-written invariant file needed for matched patterns) | `scripts/bench/symexec/invariant_templates.py` + `extract_layout.js` + `validate_templates.py`: 3/3 matched positive fixtures judge-confirmed with generated predicates; 2 negative controls judge-confirmed 0. Caveat: symbolic stage emitted 2 candidate seeds on the safe ERC-20 control, judge rejected both. Bridge replay and read-only reentrancy still need hand-written files; Daedaluzz uses instrumented flag invariants. Daedaluzz subset gate still passes (union 6, 0 oracle false positives) |
+| 2.10 | Multi-contract entry (`--entry`) and same-address self-reentrancy in the symbolic executor | DONE in symexec (`cb81096`); judge confirmation still blocked | `symseed.py --entry` on `known-read-only-reentrancy` finds the witness and real replay shows vault credit 4 vs token holding 2, but `replay-judge` confirms 0 because its `return_value` binding only resolves top-level transaction outputs, not nested `STATICCALL`s (`call_outputs_from`). Also fixed `symexec.cdbyte` for symbolic calldata bytes of dispatched callees |
+| 2.11 | DeFiHackLabs real-incident sweep | PILOT ONLY (archive RPC available for Ethereum mainnet + BSC) | `scripts/validate_defihacklabs_rediscovery.py` fixed to write `config.toml`; pilot 5 mainnet + 5 BSC incidents, 30 s / 2,500 execs each, no ABI/invariants/symseed: 10/10 campaigns ran (exit 0), 0 findings. Full 401-incident sweep not run. See [DEFIHACKLABS_CORPUS.md](DEFIHACKLABS_CORPUS.md) |
 
 ## 3. Dead code and provenance hygiene
 
@@ -120,10 +129,13 @@ scripts/verify-release-artifacts.sh              # if cutting a tagged release
    `analysis_dir`) and a temporary artifact deleted immediately on success,
    before the next step ever read it back. See `docs/SATORI.md`'s "Next
    Steps" item 6 for the full writeup.
-4. **Broader comparison:** the current Daedaluzz head-to-head still shows a
-   material search gap versus ItyFuzz; see
-   [BENCHMARK_VS_ITYFUZZ.md](BENCHMARK_VS_ITYFUZZ.md). No parity or superiority
-   claim is supported.
+4. **Broader comparison:** the five-seed same-core Daedaluzz run now puts
+   RustyFuzz above ItyFuzz (mean 90.4 vs 78.2 out of 210, gap +12.2). This is
+   one synthetic benchmark with a small state space, hand-supplied invariants,
+   and a symbolic stage that relies on that small state. RustyFuzz is below
+   ItyFuzz on maze 0 in 5/5 runs and confirms fewer than half the bugs per run.
+   No parity or superiority claim on real targets is supported. See
+   [BENCHMARK_VS_ITYFUZZ.md](BENCHMARK_VS_ITYFUZZ.md).
 5. ~~**Protocol-detector precision.**~~ Fixed: `detected_protocol_hints` was
    hardcoded to `["Unknown"]` at ingest time regardless of what the static
    analysis actually found (a real-but-latent bug, not a detection-heuristic
@@ -136,19 +148,25 @@ scripts/verify-release-artifacts.sh              # if cutting a tagged release
    LiquidStaking, Governance, Perps, Options alongside the existing
    ERC4626/AMM/LendingMarket/Oracle/Upgradeability). See
    [SATORI.md](SATORI.md)'s next-steps item 4.
-6. **Real-incident corpus (scoped, not yet executed):** the 5-fixture
-   autonomous-rediscovery gate proves rediscovery against fixtures this repo
-   authored itself. [docs/DEFIHACKLABS_CORPUS.md](DEFIHACKLABS_CORPUS.md)
-   scopes replacing that with real-world incidents from
-   [SunWeb3Sec/DeFiHackLabs](https://github.com/SunWeb3Sec/DeFiHackLabs):
-   `scripts/defihacklabs_manifest.py` extracts a manifest of 401 (of 910)
-   incidents resolved to a `{chain, fork_block, vulnerable_contract}` triple
-   purely offline, and `scripts/validate_defihacklabs_rediscovery.py` is a
-   manual-run (not CI-gated — see that doc for why: per-chain archive-RPC
-   access is a real cost/availability constraint) sweep runner. No sweep has
-   been executed yet; this is the extraction/tooling half only.
+6. **Real-incident corpus (pilot only):** the 5-fixture autonomous-rediscovery
+   gate proves rediscovery against fixtures this repo authored itself.
+   [docs/DEFIHACKLABS_CORPUS.md](DEFIHACKLABS_CORPUS.md) covers the real-world
+   successor, [SunWeb3Sec/DeFiHackLabs](https://github.com/SunWeb3Sec/DeFiHackLabs):
+   the manifest resolves 401 of 910 incidents offline. A pilot sweep ran 10
+   resolved incidents (5 Ethereum mainnet, 5 BSC, 30 s / 2,500 execs each, no
+   ABI, no invariants, no symbolic seeding): all 10 campaigns ran, 0 findings.
+   The full 401-incident sweep was not run (at the default 180 s per incident it
+   is about 20 hours) and most non-EVM chains still have no archive RPC.
+   `scripts/validate_defihacklabs_rediscovery.py` was fixed to write the
+   `config.toml` the fuzzer needs in its working directory.
 7. **Release:** complete release-specific checks and provenance verification
    before publishing a versioned binary.
+8. **Authorized-target test list:** [docs/TARGETS.md](TARGETS.md) lists 10
+   public EVM DeFi programs with source and bounty scope (Nado is active on
+   HackenProof; Relay's self-hosted program is paused). No live-target test
+   has been run yet; the Nado harness plan is in `docs/targets/nado/`.
+9. **Whitepaper:** [docs/WHITEPAPER.md](WHITEPAPER.md) describes the design,
+   the evidence, and the limits.
 
 ## 8. Honest capability statement (for the launch post)
 
@@ -159,11 +177,24 @@ scripts/verify-release-artifacts.sh              # if cutting a tagged release
   campaign mode via the `--attacker-harness` flag (parameterized attacker);
   SMT-backed concolic path solving behind the `smt` feature (linear-arith +
   bitwise + comparison over 256-bit symbolic calldata); 5/5 replay-verified
-  regression gate in CI.
+  regression gate in CI; an in-fuzzer bytecode symbolic seeding stage that
+  leads ItyFuzz on the five-seed one-core Daedaluzz benchmark (90.4 vs 78.2
+  out of 210 mean; 5/5 paired totals; maze 0 lost in 5/5); template invariant
+  generation for ERC-20 accounting, access control, proxy upgradeability and
+  reserve products (3 positive fixtures judge-confirmed with generated
+  predicates, 2 negative controls silent at the judge); cross-contract
+  dispatch and same-address self-reentrancy in the symbolic executor.
 - **Not claimed**: autonomous cold-start rediscovery on unknown real-world
-  targets, parity with ItyFuzz, or a confirmed novel live-protocol finding.
-  The 5/5 autonomous result is for curated offline fixtures and counts
+  targets, broad-suite superiority over ItyFuzz, production readiness for
+  HackenProof/Cantina live applications, or a confirmed novel live-protocol
+  finding. The 5/5 autonomous result is for curated offline fixtures and counts
   target-matched finding records; the separate replay gate verifies the
-  authored fixture sequences with typed predicates and generated PoCs.
-  Keccak/mapping path constraints are also outside the current SMT solver's
-  supported theory.
+  authored fixture sequences with typed predicates and generated PoCs. The
+  Daedaluzz lead is one synthetic benchmark (49-cell state space, no loops or
+  external calls, ABI + invariant file supplied to RustyFuzz; RustyFuzz is
+  lower on maze 0 in 5/5 runs, mean 7.8 vs 14.8). Template invariants cover 3 of 5 fixtures; the bridge
+  replay and read-only reentrancy fixtures still use hand-written files. The
+  read-only reentrancy witness is not yet judge-confirmed because the judge
+  does not resolve nested-call return values. The DeFiHackLabs pilot found 0
+  bugs on 10 incidents with a small budget. Keccak/mapping path constraints
+  are also outside the current SMT solver's supported theory.

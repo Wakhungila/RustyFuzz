@@ -100,6 +100,13 @@ with tempfile.TemporaryDirectory(prefix='rustyfuzz-defihacklabs-') as temp_dir:
         case_id = Path(incident['source_file']).stem
         case_dir = Path(temp_dir) / case_id
         case_dir.mkdir(parents=True, exist_ok=True)
+        # `rusty-fuzz fuzz` loads config.toml from the campaign working directory; without one
+        # every campaign fails immediately with "No such file or directory".
+        (case_dir / 'config.toml').write_text(
+            'chain = "evm"\nrpc_url = "http://127.0.0.1:8545"\nfork_block = 0\n'
+            f'timeout_secs = {args.duration_secs + 30}\n'
+            'corpus_dir = "corpus"\nreport_dir = "reports"\n'
+            'llm_enabled = false\nallow_synthetic_fallback = true\n')
 
         cmd = [
             str(binary), 'fuzz',

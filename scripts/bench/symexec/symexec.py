@@ -231,7 +231,12 @@ class Exec:
     # ---- calldata ----
     def cdbyte(self, i):
         if self.cdbytes is not None:
-            return z3.BitVecVal(self.cdbytes[i], 8) if i < self.cdsize else z3.BitVecVal(0, 8)
+            if i >= self.cdsize:
+                return z3.BitVecVal(0, 8)
+            b = self.cdbytes[i]
+            # Dispatched calldata bytes come from the caller's memory and may themselves be symbolic
+            # (not just concrete ints) — never wrap an existing z3 expression in BitVecVal.
+            return z3.simplify(b) if z3.is_expr(b) else z3.BitVecVal(b, 8)
         if i < 4: return z3.BitVecVal(self.sel[i], 8)
         if i >= self.cdsize: return z3.BitVecVal(0, 8)
         w, o = divmod(i - 4, 32)

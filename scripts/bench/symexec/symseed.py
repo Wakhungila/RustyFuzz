@@ -42,7 +42,7 @@ def main():
     ap.add_argument("--fixture", required=True); ap.add_argument("--abi", required=True)
     ap.add_argument("--invariants"); ap.add_argument("--out", required=True)
     ap.add_argument("--budget", type=int, default=600); ap.add_argument("--symbolic-depth", type=int, default=0, help="multi-tx symbolic execution depth (storage kept symbolic); 0 = concrete-state BFS"); ap.add_argument("--emit-states", type=int, default=0)
-    ap.add_argument("--jobs", type=int, default=None, help="worker processes for concrete-state BFS (default: up to 4 cores)")
+    ap.add_argument("--jobs", type=int, default=None, help="worker processes for concrete-state BFS (default: RUSTYFUZZ_SYMSEED_JOBS, else up to 4 cores)")
     ap.add_argument("--entry", help="account address to explore as the top-level transaction target, "
                      "instead of --fixture's own `target` (e.g. an attacker contract whose entry "
                      "points call into the real target). Needs --entry-abi. The real `target` stays "
@@ -52,6 +52,8 @@ def main():
                      "its spec names \"owner\": \"<target address>\"")
     ap.add_argument("--entry-abi", help="ABI of --entry, if different from --abi")
     a = ap.parse_args()
+    if a.jobs is None and os.environ.get("RUSTYFUZZ_SYMSEED_JOBS"):
+        a.jobs = int(os.environ["RUSTYFUZZ_SYMSEED_JOBS"])
     fx = json.load(open(a.fixture)); abi = json.load(open(a.abi))
     victim = fx["target"].lower()
     entry = (a.entry or fx["target"]).lower()

@@ -2,21 +2,28 @@
 
 Measured 2026-11-20 in the sandbox. Harness: `scripts/bench/daedaluzz.py`.
 
-## Status update — 2026-12-06
+## Status update — 2026-12-21
 
-The latest `main` CI run (`5ea77f5`) passed and its autonomous campaign gate
-reported target-matched findings for 5/5 curated offline fixtures. That gate
-uses fixture bytecode, supplied ABIs and applicable invariants, an attacker
-harness, and symbolic seeding; it does not require confirmation-tier proofs,
-minimization, or Foundry PoCs. It is not a substitute for this Daedaluzz
-comparison and does not demonstrate discovery on unknown deployed contracts.
+Current head-to-head: five paired runs, both tools on one core (`taskset -c 0`),
+120 s per maze per run, mazes 0-4 (210 bugs). RustyFuzz mean **90.4/210**,
+ItyFuzz mean **78.2/210**, gap **+12.2** (95% CI about +5.3 to +19.1).
+RustyFuzz is higher in total in 5/5 paired runs, but lower in maze 0 in 5/5 runs,
+and both tools find fewer than half of the 210 bugs in any single run. The lead
+comes from the in-fuzzer symbolic seeding stage; fuzzing alone was far behind
+(judge-confirmed mean 12.7 at 2-core 120 s, union 21).
 
-The measured comparison below remains the best current direct comparison in
-this repository: ItyFuzz found 78/210 bugs in one run per maze, while RustyFuzz
-confirmed 13/10/15 per seed across three runs (mean 12.7, union 21). The setup
-and run counts differ, so treat the roughly 6x gap as an estimate, not a
-definitive ranking. No independently verified novel live-protocol finding is
-documented in this repository as of this update.
+This is one synthetic benchmark. The mazes have a small state space (49 cells),
+no loops and no external calls. RustyFuzz gets the ABI and an invariant file;
+ItyFuzz gets only bytecode and ABI. The result is not evidence about real
+protocols. No independently verified novel live-protocol finding is documented in
+this repository as of this update. Older rows in this file (the 12.7/21 result,
+oracle-only counts, a ~6x gap) are history, not the current result.
+
+The 2026-12-06 CI run (`5ea77f5`) passed and its autonomous campaign gate reported
+target-matched finding records for 5/5 curated offline fixtures. That gate uses
+fixture bytecode, supplied ABIs and applicable invariants, an attacker harness,
+and symbolic seeding; it does not require confirmation-tier proofs, minimization,
+or Foundry PoCs. It is not a substitute for a real-target result.
 
 **Setup.** Daedaluzz mazes 0-4 (210 assertion bugs total), each rewritten by
 `scripts/bench/instrument_maze.py` so `emit AssertionFailed("N"); assert(false);` becomes a
@@ -304,17 +311,94 @@ What this shows and what it does not show:
   machine state and run order add variance beyond the RNG seed. Do not mix rows from the two runs.
 - Both tools still found fewer than half the bugs on one core with 120 s per maze.
 
+### Why RustyFuzz loses maze 0 and varies on mazes 1 and 4
+
+Analysis of the existing five-seed results only (`h2h_1core_120s_seeds1-5.json`); no new runs.
+"Core" = bug ids confirmed in all 5 seeds; "variable" = confirmed in at least one but not all 5.
+
+| maze | RF core | RF variable | RF union | variable share of RF union | ItyFuzz core | ItyFuzz union |
+|---|---|---|---|---|---|---|
+| 0 | 4 | 11 | 15 | 73% | 12 | 19 |
+| 1 | 16 | 8 | 24 | 33% | 16 | 18 |
+| 2 | 17 | 8 | 25 | 32% | 15 | 19 |
+| 3 | 22 | 2 | 24 | 8% | 12 | 17 |
+| 4 | 10 | 15 | 25 | 60% | 13 | 18 |
+
+**Maze 0 (RustyFuzz lower in 5/5 runs, mean 7.8 vs 14.8).**
+- Only 4 bug ids are confirmed by every seed (2, 8, 9, 16). The other 11 of the 15 union ids come and go:
+  seeds give 7, 10, 4, 9, 9 confirmed bugs, against ItyFuzz's 14, 18, 14, 15, 13.
+- Seven bug ids that ItyFuzz found were never confirmed by RustyFuzz in any of the 5 seeds
+  (11, 17, 25, 27, 37, 39, 41). Nine of RustyFuzz's 11 variable ids are in ItyFuzz's always-found set
+  (ItyFuzz core = 12 ids), so the loss is mostly RustyFuzz failing to reach ids ItyFuzz reaches every run,
+  not a different search direction.
+- Guard depth does not explain it. The 7 never-found ids sit behind 4-14 nested `if`s; RustyFuzz's
+  always-found ids are behind 5-12 and its sometimes-found ids behind 3-17. Bug depth is in the same range.
+- The one-core budget hits maze 0 hardest: the 4-core shared-clock run above confirmed 29/43 on maze 0,
+  and the one-core mean is 7.8/43. By comparison maze 3 is 27 on 4 cores vs 23.0 mean on one core.
+  The symbolic BFS seed rate is therefore the likely driver; maze 0 loses the most when seeding drops
+  from up to 4 workers to 1.
+
+**Mazes 1 and 4 (high RustyFuzz variance).**
+- Maze 1 totals per seed: 20, 24, 23, 20, 16. Maze 4: 10, 14, 19, 22, 24. ItyFuzz stays at 14-18 on both.
+- Maze 4 rises with seed order inside the same benchmark process (seed 1 -> seed 5 is 10 -> 24 confirmed).
+  The RNG seed changes at the same time, so the existing results cannot separate a seed effect from a
+  run-order/time effect (cache, CPU state, earlier runs in the same process).
+- Maze 4 also has the largest variable share (15 of 25 union ids, 60%). Most variable ids there (11 of 15)
+  are ids ItyFuzz finds at least once. Mazes 2 and 3 have much smaller variation (32% and 8%).
+- Per-run symbolic seed counts were not logged in this run, so the data cannot separate "fewer symbolic
+  seeds produced in 120 s" from "fuzzer did not execute the seeds it got". Logging seed counts per run is
+  the next measurement needed.
+- Caveat: one sample per (maze, seed); these are correlations, not a controlled experiment.
+
+## Template invariant generation (2026-12-21)
+
+`scripts/bench/symexec/invariant_templates.py` generates an invariant file from the ABI, the solc
+storage layout (`extract_layout.js`) and the fixture state, so a contract that matches a common pattern
+does not need a hand-written invariant file. Generated files use the existing `--invariants` schema and
+predicate language. Templates:
+
+| template | trigger | generated invariant |
+|---|---|---|
+| `erc20_accounting` | `totalSupply()` + `balanceOf(address)` ABI; supply slot + address-keyed balance mapping | `totalSupply >= sum(tracked balances)` (lower bound; equality over a subset of keys would be unsound) |
+| `access_control` | mint-like ABI entry + balance mapping + attacker address | attacker's tracked balance equals its initial value (`sum(attackerBalance) == 0` on the fixtures) |
+| `proxy_upgradeability` | `upgradeTo` (+ `initialize`/`ownership`/`implementation`) ABI + owner slot | `owner == expected && implSlot != 0` (EIP-1967 slot; expected = initial owner or fixture victim) |
+| `reserve_product` | `reserve0`/`reserve1` slots with non-zero initial values | `reserve0 * reserve1 >= <initial product>` |
+
+Tracked keys are the attacker, the victim and every fixture account for address-keyed mappings, and
+every 32-byte calldata word of the fixture's authored transactions for `bytes32` mappings.
+
+Validated with `scripts/bench/symexec/validate_templates.py --solcjs-dir <dir with solc 0.8.30>`
+(30 s symbolic budget per case, depth 3, replay-judge on pristine state):
+
+| case | template(s) | seeds | judge-confirmed |
+|---|---|---|---|
+| known-erc20-bad-mint-inflation | access_control, erc20_accounting | 1 | 1 (`sum(attackerBalanceof) == 0`) |
+| known-uninitialized-proxy-takeover | proxy_upgradeability | 1 | 1 (`owner == 0xbbbb... && implSlot != 0`) |
+| known-flashloan-price-manipulation | reserve_product | 1 | 1 (`reserve0 * reserve1 >= 1000000000000`) |
+| negative control: erc20-owner-mint | access_control, erc20_accounting | 2 | 0 |
+| negative control: amm-balanced-swap | reserve_product | 0 | 0 |
+
+Result: 3/3 matched positive fixtures have the template predicate confirmed by replay-judge, and both
+safe negative controls have zero confirmed predicates. Caveat: on the safe `erc20-owner-mint` control the
+symbolic stage did emit 2 candidate seeds; replay-judge rejected both (0 confirmed), so the judge verdict
+layer filters them, the symbolic model does not. `known-bridge-nonce-replay` and
+`known-read-only-reentrancy` do not match any of the four templates and still use hand-written files;
+Daedaluzz mazes use the instrumented `sum(bN) <= 0` flag invariants, not these templates. The Daedaluzz
+subset gate (`validate_daedaluzz_subset.py`, mazes 0 and 3, seeds 1-2, 60 s) passed after the symexec
+change: judge-confirmed union 6 (floor 3), 0 oracle-claimed bugs rejected by the judge.
+
 ## Methodology and caveats (read before quoting any number)
-- Headline = judge-verified rows only (120 s table above). Every oracle-counted row earlier in this file is
-  **not comparable / not judge-verified** and is kept only as history.
-- Setup: mazes 0-4 of Daedaluzz (210 bugs total), RustyFuzz single-process, 2-core cloud sandbox, seeds 1-3,
-  120 s each, build = commit $(git rev-parse --short HEAD at time of run: see git log for "docs: judge-verified 120s").
-  Raw per-run output: benchmarks/results/daedaluzz/judge_120s_seeds123.log (45 s A/B logs alongside).
-- Seed variance is 3-5 bugs per seed (13/10/15); deltas smaller than that are noise.
-- Not apples-to-apples: ItyFuzz's 79/210 comes from its typed-bug event, RustyFuzz's from the replay judge
-  reading `__bugs[N]` after replaying *all* stored corpus inputs (not only reported artifacts). ItyFuzz was run
-  with the budget/hardware of the earlier session, not re-run alongside the 120 s runs above. Treat the gap as an
-  estimate (~6x) until both run back-to-back with the same time budget.
+- Current headline = the five-seed, same-core, same-120 s run below (RustyFuzz 90.4 vs ItyFuzz 78.2).
+  Every oracle-counted row earlier in this file is **not comparable / not judge-verified** and is kept only as history.
+- Both tools: Daedaluzz mazes 0-4 (210 bugs total), 120 s wall clock per maze per run, pinned to CPU 0
+  (`taskset -c 0`), RustyFuzz symbolic seeding limited to one worker (`RUSTYFUZZ_SYMSEED_JOBS=1`).
+  Raw output: `benchmarks/results/daedaluzz/h2h_1core_120s_seeds1-5.{json,log}` (git-ignored).
+- Seed variance is real and large: RustyFuzz total SD 6.5 across the 5 runs (range 79-95), ItyFuzz SD 2.3
+  (range 76-82). Maze-level deltas of a few bugs are within noise. Maze 0 RustyFuzz mean 7.8 vs ItyFuzz 14.8.
+- Not apples-to-apples: RustyFuzz gets the ABI and an invariant file and is scored by `replay-judge` reading
+  `__bugs[N]` after replaying all stored corpus inputs plus symbolic seeds; ItyFuzz gets bytecode + ABI and is
+  scored from its `Invariant "N" violated` output. The symbolic seeding stage is the source of the lead and
+  works because the maze state space is tiny.
 - "No real-target finding" means: none produced by RustyFuzz in this project's own runs; no
   independently verified novel finding on a live contract is documented.
 
@@ -511,6 +595,34 @@ Dispatch alone does not unblock it, and getting it working is a materially bigge
 3. Its invariant also needs a `return_value`-kind symbol (the real return value of calling
    `token.balanceOf(vault)`), which the predicate engine doesn't evaluate yet — a smaller, well-scoped addition
    on top of (1) and (2), not a blocker on its own.
+
+### Update 2026-12-21: multi-contract entry and same-address re-entry are implemented; judge still cannot confirm the predicate
+
+`--entry` (top-level transactions target an attacker contract instead of the fixture
+`target`) and same-address self-reentrancy (a nested call back into a frame whose own call is
+still open uses that frame's live in-progress storage) were added in `cb81096`. A follow-up fix
+in `symexec.py`'s `cdbyte` stops wrapping symbolic calldata bytes of a dispatched callee in
+`BitVecVal` (previously a z3 parser error).
+
+With those changes, running symseed from the attacker contract:
+
+```
+python3 scripts/bench/symexec/symseed.py \
+  --fixture benchmarks/historical/known_vulnerable/fixtures/known-read-only-reentrancy.json \
+  --abi benchmarks/historical/known_vulnerable/abi/ReentrantAttacker.abi.json \
+  --invariants benchmarks/historical/known_vulnerable/known-read-only-reentrancy.invariants.json \
+  --entry 0x3300000000000000000000000000000000000003 --symbolic-depth 3 --budget 90 --out <dir>
+```
+
+finds `bug_vaultRemainsSolvent.json` at depth 2 (deposit 2, withdraw 0). On real replay the
+exploit executes: after the second transaction the vault has credited `vaultBalances[attacker] = 4`
+while the hook token holds `2` for the vault (trace via `JUDGE_TRACE=1`), and symseed's model gives
+the same numbers (`4 > 2`). `replay-judge` still prints `judge_invariants confirmed=0`: its
+`return_value` binding resolves only a transaction's single top-level call output
+(`call_outputs_from` in `src/engine/invariant_runtime.rs` filters `CallKind::Transaction`), while
+`poolHolding` here is the return value of a nested `STATICCALL` to `token.balanceOf(vault)`. So the
+remaining gap for this fixture is predicate observation of nested calls in the replay/predicate
+layer, not symbolic search. Until that is fixed the fixture stays unconfirmed by the judge.
 
 **Scope for "real contract" claims:** these are small single-contract (now: mostly-single-contract, with real
 callees) fixtures built for this benchmark, not mainnet protocols (`benchmarks/historical/fixtures/` has real
