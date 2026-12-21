@@ -403,20 +403,26 @@ fn solve_comparison_word(
 }
 
 fn solve_expression_comparison(input: ComparisonSolveInput<'_>) -> Option<(TaintSource, U256)> {
+    // When a symbolic expression is present, the desired value is the value of
+    // that expression, not of the raw source. If the expression cannot be
+    // inverted (And/Or, non-constant operand, expression depth bound), the
+    // only sound answer is `None`. Writing the desired value directly into
+    // the source is a false prediction whenever the expression is not the
+    // identity.
     match input.tainted_operand {
         ComparisonOperand::Lhs => {
             let desired = solve_lhs_comparison(input.op, input.rhs, input.target_true)?;
-            input
-                .lhs_expression
-                .and_then(|expr| solve_expression_to_source(expr, desired))
-                .or_else(|| Some((input.fallback_source.clone(), desired)))
+            match input.lhs_expression {
+                Some(expr) => solve_expression_to_source(expr, desired),
+                None => Some((input.fallback_source.clone(), desired)),
+            }
         }
         ComparisonOperand::Rhs => {
             let desired = solve_rhs_comparison(input.op, input.lhs, input.target_true)?;
-            input
-                .rhs_expression
-                .and_then(|expr| solve_expression_to_source(expr, desired))
-                .or_else(|| Some((input.fallback_source.clone(), desired)))
+            match input.rhs_expression {
+                Some(expr) => solve_expression_to_source(expr, desired),
+                None => Some((input.fallback_source.clone(), desired)),
+            }
         }
         ComparisonOperand::Unknown => {
             let lhs_desired = solve_lhs_comparison(input.op, input.rhs, input.target_true)
@@ -434,31 +440,39 @@ fn solve_expression_to_source(
     target: U256,
 ) -> Option<(TaintSource, U256)> {
     match expr {
-        SymbolicExpression::Source(source) => Some((source.clone(), target)),
+        SymbolicExpression::Source(source) => {
+            // `msg.sender` is a 20-byte address: a value wider than 160 bits
+            // cannot be applied (apply_concolic_hint truncates it), so it is
+            // not a sound prediction.
+            if matches!(source, TaintSource::Caller) && target >> 160 != U256::ZERO {
+                return None;
+            }
+            // Exploration mode clamps `tx.value` to this bound, so a larger
+            // prediction is not executable.
+            if matches!(source, TaintSource::CallValue)
+                && target > U256::from(rustyfuzz_evm::executor::MAX_FUZZ_CALL_VALUE_WEI)
+            {
+                return None;
+            }
+            Some((source.clone(), target))
+        }
         SymbolicExpression::Constant(_) => None,
+        // EVM arithmetic wraps mod 2^256, so the inverse must wrap too.
         SymbolicExpression::Add(lhs, rhs) => {
             if let Some(rhs_const) = constant_value(rhs) {
-                return target
-                    .checked_sub(rhs_const)
-                    .and_then(|next| solve_expression_to_source(lhs, next));
+                return solve_expression_to_source(lhs, target.wrapping_sub(rhs_const));
             }
             if let Some(lhs_const) = constant_value(lhs) {
-                return target
-                    .checked_sub(lhs_const)
-                    .and_then(|next| solve_expression_to_source(rhs, next));
+                return solve_expression_to_source(rhs, target.wrapping_sub(lhs_const));
             }
             None
         }
         SymbolicExpression::Sub(lhs, rhs) => {
             if let Some(rhs_const) = constant_value(rhs) {
-                return target
-                    .checked_add(rhs_const)
-                    .and_then(|next| solve_expression_to_source(lhs, next));
+                return solve_expression_to_source(lhs, target.wrapping_add(rhs_const));
             }
             if let Some(lhs_const) = constant_value(lhs) {
-                return lhs_const
-                    .checked_sub(target)
-                    .and_then(|next| solve_expression_to_source(rhs, next));
+                return solve_expression_to_source(rhs, lhs_const.wrapping_sub(target));
             }
             None
         }

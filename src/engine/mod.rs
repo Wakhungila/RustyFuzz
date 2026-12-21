@@ -36,4 +36,5 @@ pub mod provenance;
 pub mod scheduler;
 pub mod scoring;
 pub mod seed_intelligence;
+pub mod soundness_audit;
 pub mod target_profile;

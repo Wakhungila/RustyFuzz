@@ -23,7 +23,8 @@ use std::collections::{HashMap, HashSet};
 type CachedAccount = DbAccount;
 
 const FUZZ_CALLER_BALANCE_WEI: u128 = 1_000_000_000_000_000_000_000_000_000_000;
-const MAX_FUZZ_CALL_VALUE_WEI: u128 = 100_000_000_000_000_000_000;
+/// Upper bound the executor places on `tx.value` in exploration mode.
+pub const MAX_FUZZ_CALL_VALUE_WEI: u128 = 100_000_000_000_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionMode {
