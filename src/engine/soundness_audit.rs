@@ -7,15 +7,24 @@
 //! to new coverage or a finding, so nothing in the campaign path checks whether
 //! the solver's *specific prediction* came true.
 //!
+//! The audit also covers `Waypoint::Comparison` entries. A comparison opcode
+//! clears the taint on its own result in the inspector, so the common shape
+//! `if (x == CONST)` emits only a `Comparison` waypoint (no `BranchPath` at the
+//! `JUMPI`). For those waypoints the solver predicts that the comparison
+//! result flips (`ConcolicStrategy::FlipComparison`), and the audit checks
+//! that result on concrete re-execution.
+//!
 //! This module performs that check end to end:
 //!
-//! 1. execute the transaction concretely and collect every branch waypoint;
-//! 2. for each branch, ask the solver for a hint;
+//! 1. execute the transaction concretely and collect every branch and tainted
+//!    comparison waypoint;
+//! 2. ask the solver for a hint for each site;
 //! 3. apply the hint with the same applier the mutator uses
 //!    (`crate::evm::fuzz::apply_concolic_hint`);
 //! 4. re-execute the modified transaction from the same initial state;
-//! 5. compare the re-run's branch direction at that `pc` with the predicted
-//!    direction (the opposite of the original).
+//! 5. compare the re-run's outcome at that `pc` with the predicted one (the
+//!    opposite of the original): branch direction for a branch site,
+//!    comparison result for a comparison site.
 //!
 //! Any agreement failure means the taint tracking, the symbolic expression
 //! model, the SMT encoding, or the inversion heuristic produced a hint that
@@ -25,8 +34,9 @@
 //! - a frozen corpus of small hand-checked programs (`ProgramSpec::branch_program`
 //!   and explicit `ProgramSpec`s) that must always agree;
 //! - [`random_branch_program`], a deterministic generator of branch-shaped
-//!   bytecode (tainted calldata/caller/call value, arithmetic chain, `JUMPI`)
-//!   that hunts for divergence between the predicted and the actual direction.
+//!   bytecode (tainted calldata/caller/call value, arithmetic chain, optional
+//!   comparison against a constant, `JUMPI`) that hunts for divergence between
+//!   the predicted and the actual outcome.
 
 use crate::common::types::{ChainState, SingletonTx, Waypoint};
 use crate::engine::concolic::{ConcolicHint, ConcolicRepairTarget, ConcolicSolver};
@@ -41,6 +51,7 @@ use rustyfuzz_evm::execution::TxExecutionResult;
 use rustyfuzz_evm::executor::EvmExecutor;
 use rustyfuzz_evm::fork_db::ForkDb;
 use rustyfuzz_evm::inspector::MAP_SIZE;
+use std::collections::HashMap;
 
 /// A single-transaction EVM program to audit: the deployed code, optional
 /// storage slots, and the transaction inputs.
@@ -107,12 +118,23 @@ impl HintPlacement {
     }
 }
 
-/// What the re-execution did at the audited branch `pc`.
+/// Kind of waypoint the audit re-executes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuditedSite {
+    /// `Waypoint::BranchPath`: the audit checks the `JUMPI` direction.
+    Branch,
+    /// `Waypoint::Comparison`: the comparison result cleared its taint, so no
+    /// `BranchPath` exists; the audit checks the comparison result itself.
+    Comparison,
+}
+
+/// What the re-execution did at the audited site.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BranchObservation {
-    /// The branch was reached and went this way.
-    Reached { taken: bool },
-    /// The branch was never reached in the re-run.
+pub enum SiteObservation {
+    /// The site was reached and produced this value (branch taken, or
+    /// comparison condition held).
+    Reached { value: bool },
+    /// The site was never reached in the re-run.
     NotReached,
     /// The re-execution itself returned an error.
     ExecutionFailed(String),
@@ -122,22 +144,24 @@ pub enum BranchObservation {
 #[derive(Debug, Clone)]
 pub struct HintAuditOutcome {
     /// Zero-based occurrence index of this `pc` among the original run's
-    /// branch waypoints (a loop can hit the same `pc` more than once).
+    /// waypoints of the same kind (a loop can hit the same `pc` more than
+    /// once).
     pub occurrence: usize,
     pub pc: usize,
-    /// Ground truth in the original run.
-    pub taken_before: bool,
+    pub site: AuditedSite,
+    /// Ground truth in the original run (branch taken, or comparison held).
+    pub before: bool,
     pub hint: ConcolicHint,
     pub placement: HintPlacement,
     /// Ground truth in the re-run with the hint applied.
-    pub after: BranchObservation,
+    pub after: SiteObservation,
 }
 
 impl HintAuditOutcome {
-    /// True when the re-run reaches the branch and takes the opposite
-    /// direction — exactly what the hint predicted.
+    /// True when the re-run reaches the site and produces the opposite value
+    /// — exactly what the hint predicted.
     pub fn flipped(&self) -> bool {
-        matches!(self.after, BranchObservation::Reached { taken } if taken != self.taken_before)
+        matches!(self.after, SiteObservation::Reached { value } if value != self.before)
     }
 
     /// True when the solver made a prediction and concrete execution did not
@@ -147,16 +171,21 @@ impl HintAuditOutcome {
     }
 
     pub fn describe(&self) -> String {
+        let site = match self.site {
+            AuditedSite::Branch => "branch",
+            AuditedSite::Comparison => "comparison",
+        };
         let after = match &self.after {
-            BranchObservation::Reached { taken } => format!("taken={taken}"),
-            BranchObservation::NotReached => "branch not reached".to_string(),
-            BranchObservation::ExecutionFailed(err) => format!("re-execution failed: {err}"),
+            SiteObservation::Reached { value } => format!("value={value}"),
+            SiteObservation::NotReached => "not reached".to_string(),
+            SiteObservation::ExecutionFailed(err) => format!("re-execution failed: {err}"),
         };
         format!(
-            "pc={} occurrence={} before taken={} -> {} (hint source={:?} target={:?} placement={:?} strategy={:?})",
+            "site={} pc={} occurrence={} before={} -> {} (hint source={:?} target={:?} placement={:?} strategy={:?})",
+            site,
             self.pc,
             self.occurrence,
-            self.taken_before,
+            self.before,
             after,
             self.hint.source,
             self.hint.repair_target,
@@ -171,7 +200,10 @@ impl HintAuditOutcome {
 pub struct AuditReport {
     /// Branch waypoints in the original run, in order (`pc`, `taken`).
     pub baseline_branches: Vec<(usize, bool)>,
-    /// Number of branch waypoints for which the solver returned no hint.
+    /// Tainted comparison waypoints in the original run, in order (`pc`,
+    /// `condition`).
+    pub baseline_comparisons: Vec<(usize, bool)>,
+    /// Number of audited waypoints for which the solver returned no hint.
     pub skipped_no_hint: usize,
     /// One outcome per hint the solver produced.
     pub outcomes: Vec<HintAuditOutcome>,
@@ -199,18 +231,91 @@ fn branches(waypoints: &[Waypoint]) -> Vec<(usize, bool)> {
         .collect()
 }
 
-/// Every branch waypoint with its occurrence index at that `pc`.
-fn branch_waypoints(waypoints: &[Waypoint]) -> Vec<(usize, usize, bool, &Waypoint)> {
-    let mut seen: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+/// Every tainted comparison waypoint, in order (`pc`, `condition`).
+fn comparisons(waypoints: &[Waypoint]) -> Vec<(usize, bool)> {
+    waypoints
+        .iter()
+        .filter_map(|w| match w {
+            Waypoint::Comparison {
+                pc,
+                condition,
+                taint_source: Some(_),
+                ..
+            } => Some((*pc, *condition)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One audited waypoint with its occurrence index at that `(site, pc)`.
+struct AuditedWaypoint<'a> {
+    site: AuditedSite,
+    pc: usize,
+    occurrence: usize,
+    before: bool,
+    waypoint: &'a Waypoint,
+}
+
+fn audited_waypoints(waypoints: &[Waypoint]) -> Vec<AuditedWaypoint<'_>> {
+    let mut seen: HashMap<(AuditedSite, usize), usize> = HashMap::new();
     let mut out = Vec::new();
-    for w in waypoints {
-        if let Waypoint::BranchPath { pc, taken, .. } = w {
-            let count = seen.entry(*pc).or_insert(0);
-            out.push((*pc, *count, *taken, w));
-            *count += 1;
-        }
+    for waypoint in waypoints {
+        let (site, pc, before) = match waypoint {
+            Waypoint::BranchPath { pc, taken, .. } => (AuditedSite::Branch, *pc, *taken),
+            Waypoint::Comparison {
+                pc,
+                condition,
+                taint_source: Some(_),
+                ..
+            } => (AuditedSite::Comparison, *pc, *condition),
+            _ => continue,
+        };
+        let count = seen.entry((site, pc)).or_insert(0);
+        out.push(AuditedWaypoint {
+            site,
+            pc,
+            occurrence: *count,
+            before,
+            waypoint,
+        });
+        *count += 1;
     }
     out
+}
+
+fn observe_at(
+    waypoints: &[Waypoint],
+    site: AuditedSite,
+    pc: usize,
+    occurrence: usize,
+) -> SiteObservation {
+    let values: Vec<bool> = waypoints
+        .iter()
+        .filter_map(|w| match (site, w) {
+            (
+                AuditedSite::Branch,
+                Waypoint::BranchPath {
+                    pc: waypoint_pc,
+                    taken,
+                    ..
+                },
+            ) if *waypoint_pc == pc => Some(*taken),
+            (
+                AuditedSite::Comparison,
+                Waypoint::Comparison {
+                    pc: waypoint_pc,
+                    condition,
+                    taint_source: Some(_),
+                    ..
+                },
+            ) if *waypoint_pc == pc => Some(*condition),
+            _ => None,
+        })
+        .collect();
+    match values.get(occurrence) {
+        Some(&value) => SiteObservation::Reached { value },
+        None => SiteObservation::NotReached,
+    }
 }
 
 fn base_db(spec: &ProgramSpec) -> CacheDB<ForkDb> {
@@ -257,7 +362,8 @@ fn execute(
 }
 
 /// Run the full soundness audit on one program: record ground truth, solve a
-/// hint per branch waypoint, apply it, re-execute, and compare.
+/// hint per branch or tainted comparison waypoint, apply it, re-execute, and
+/// compare.
 pub fn audit_program(spec: &ProgramSpec) -> AuditReport {
     let db = base_db(spec);
     let block_env = create_offline_fallback_block_env(1);
@@ -280,14 +386,16 @@ pub fn audit_program(spec: &ProgramSpec) -> AuditReport {
     };
 
     let baseline_branches = branches(&result.waypoints);
+    let baseline_comparisons = comparisons(&result.waypoints);
     let solver = ConcolicSolver::new();
     let mut report = AuditReport {
-        baseline_branches: baseline_branches.clone(),
+        baseline_branches,
+        baseline_comparisons,
         ..Default::default()
     };
 
-    for (pc, occurrence, taken_before, waypoint) in branch_waypoints(&result.waypoints) {
-        let Some(hint) = solver.solve_hint(0, waypoint) else {
+    for audited in audited_waypoints(&result.waypoints) {
+        let Some(hint) = solver.solve_hint(0, audited.waypoint) else {
             report.skipped_no_hint += 1;
             continue;
         };
@@ -296,23 +404,20 @@ pub fn audit_program(spec: &ProgramSpec) -> AuditReport {
         let _ = apply_concolic_hint(&mut mutated, &hint, None);
 
         let after = match execute(&db, &block_env, &mutated) {
-            Ok(rerun) => {
-                let at_pc: Vec<bool> = branches(&rerun.waypoints)
-                    .into_iter()
-                    .filter_map(|(branch_pc, taken)| (branch_pc == pc).then_some(taken))
-                    .collect();
-                match at_pc.get(occurrence) {
-                    Some(&taken) => BranchObservation::Reached { taken },
-                    None => BranchObservation::NotReached,
-                }
-            }
-            Err(err) => BranchObservation::ExecutionFailed(err),
+            Ok(rerun) => observe_at(
+                &rerun.waypoints,
+                audited.site,
+                audited.pc,
+                audited.occurrence,
+            ),
+            Err(err) => SiteObservation::ExecutionFailed(err),
         };
 
         report.outcomes.push(HintAuditOutcome {
-            occurrence,
-            pc,
-            taken_before,
+            occurrence: audited.occurrence,
+            pc: audited.pc,
+            site: audited.site,
+            before: audited.before,
             hint,
             placement,
             after,
@@ -338,7 +443,10 @@ impl Lcg {
     }
 
     fn below(&mut self, n: u64) -> u64 {
-        self.next() % n.max(1)
+        // Multiply-shift uses the high bits of the output; `% n` on the low
+        // bits was biased for consecutive seeds (`below(2)` picked one value
+        // almost every time), which starved the comparison variant.
+        ((u128::from(self.next()) * u128::from(n.max(1))) >> 32) as u64
     }
 
     fn pick<T: Copy>(&mut self, items: &[T]) -> T {
@@ -355,12 +463,31 @@ fn push32(out: &mut Vec<u8>, value: U256) {
 ///
 /// Shape: a tainted value (`CALLDATALOAD` at a word offset, `CALLER`, or
 /// `CALLVALUE`), zero to two arithmetic operations with a constant, then
-/// `PUSH2 dest; JUMPI; STOP; JUMPDEST; STOP`. The branch condition is the
-/// tainted value itself (possibly transformed), so the inspector records a
-/// `BranchPath` waypoint for it.
+/// either the value itself or a comparison of it against a constant, then
+/// `PUSH2 dest; JUMPI; STOP; JUMPDEST; STOP`.
+///
+/// The comparison variant covers the common `if (x == CONST)` / `if (x < CONST)`
+/// shape. Comparison opcodes clear the taint on their result, so the inspector
+/// records only a `Waypoint::Comparison` for it, never a `BranchPath`.
 pub fn random_branch_program(seed: u64) -> ProgramSpec {
     let mut rng = Lcg(seed ^ 0x9e37_79b9_7f4a_7c15);
     let mut prefix = Vec::new();
+
+    const OPS: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0x06, 0x16, 0x17, 0x18];
+    const CONSTANTS: [u64; 9] = [0, 1, 2, 7, 10, 255, 256, 65_537, 1_000_000];
+    let comparison_op = rng.pick(&[0x10u8, 0x11, 0x12, 0x13, 0x14]);
+    let use_comparison = rng.below(2) == 0;
+    let tainted_on_left = use_comparison && rng.below(2) == 0;
+    let mut comparison_constant = U256::from(rng.pick(&CONSTANTS));
+    if rng.below(8) == 0 {
+        comparison_constant = U256::MAX - U256::from(rng.below(3));
+    }
+    if use_comparison && tainted_on_left {
+        // Push the comparison RHS first so the tainted value ends up on top of
+        // the stack (the LHS) at the comparison opcode. The arithmetic chain
+        // below only consumes values above it.
+        push32(&mut prefix, comparison_constant);
+    }
 
     let head = rng.below(3);
     let calldata_offset: usize = match head {
@@ -382,8 +509,6 @@ pub fn random_branch_program(seed: u64) -> ProgramSpec {
         }
     };
 
-    const OPS: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0x06, 0x16, 0x17, 0x18];
-    const CONSTANTS: [u64; 9] = [0, 1, 2, 7, 10, 255, 256, 65_537, 1_000_000];
     let op_count = rng.below(3);
     for _ in 0..op_count {
         let op = rng.pick(&OPS);
@@ -401,6 +526,14 @@ pub fn random_branch_program(seed: u64) -> ProgramSpec {
         }
         push32(&mut prefix, constant);
         prefix.push(op);
+    }
+
+    if use_comparison {
+        if !tainted_on_left {
+            // Tainted value is below the constant, so it becomes the RHS.
+            push32(&mut prefix, comparison_constant);
+        }
+        prefix.push(comparison_op);
     }
 
     let dest = (prefix.len() + 5) as u16;

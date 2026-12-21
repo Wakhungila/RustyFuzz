@@ -301,14 +301,14 @@ jobs:
             benchmarks/results/daedaluzz-subset/
 
   # Concolic soundness gate: checks the solver's own predictions, not detection
-  # accuracy. For each BranchPath waypoint that the inspector records, the
-  # audit solves a hint, applies it with the campaign applier
-  # (apply_concolic_hint), re-executes the transaction concretely and requires
-  # the branch at that pc to go the other way, as predicted. It runs a frozen
-  # corpus of hand-checked programs plus deterministic random branch-shaped
-  # bytecode (tests/concolic_hint_soundness.rs). This is separate from the
-  # Executable Oracle, Replay Regression and Autonomous Rediscovery gates,
-  # which test detection, not solver correctness.
+  # accuracy. For each BranchPath and tainted Comparison waypoint that the
+  # inspector records, the audit solves a hint, applies it with the campaign
+  # applier (apply_concolic_hint), re-executes the transaction concretely and
+  # requires the branch direction or comparison result at that pc to go the
+  # other way, as predicted. It runs a frozen corpus of hand-checked programs
+  # plus deterministic random branch-shaped bytecode (tests/concolic_hint_soundness.rs).
+  # This is separate from the Executable Oracle, Replay Regression and
+  # Autonomous Rediscovery gates, which test detection, not solver correctness.
   concolic-soundness:
     name: Concolic Soundness Regression
     runs-on: ubuntu-latest
