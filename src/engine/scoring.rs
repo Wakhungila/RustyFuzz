@@ -566,9 +566,13 @@ fn expression_uses_calldata(expression: &Option<SymbolicExpression>) -> bool {
         | Some(SymbolicExpression::Mod(left, right))
         | Some(SymbolicExpression::And(left, right))
         | Some(SymbolicExpression::Or(left, right))
-        | Some(SymbolicExpression::Xor(left, right)) => {
+        | Some(SymbolicExpression::Xor(left, right))
+        | Some(SymbolicExpression::Keccak(left, right)) => {
             expression_uses_calldata(&Some((**left).clone()))
                 || expression_uses_calldata(&Some((**right).clone()))
+        }
+        Some(SymbolicExpression::Storage(slot)) => {
+            expression_uses_calldata(&Some((**slot).clone()))
         }
         _ => false,
     }
@@ -595,9 +599,13 @@ fn expression_uses_storage(expression: &Option<SymbolicExpression>) -> bool {
         | Some(SymbolicExpression::Mod(left, right))
         | Some(SymbolicExpression::And(left, right))
         | Some(SymbolicExpression::Or(left, right))
-        | Some(SymbolicExpression::Xor(left, right)) => {
+        | Some(SymbolicExpression::Xor(left, right))
+        | Some(SymbolicExpression::Keccak(left, right)) => {
             expression_uses_storage(&Some((**left).clone()))
                 || expression_uses_storage(&Some((**right).clone()))
+        }
+        Some(SymbolicExpression::Storage(slot)) => {
+            expression_uses_storage(&Some((**slot).clone()))
         }
         _ => false,
     }

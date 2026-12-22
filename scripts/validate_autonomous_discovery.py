@@ -9,13 +9,17 @@ concolic autonomously discovered the bug — WITHOUT the human-authored
 `transactions` array the replay gate uses.
 
 This is the ItyFuzz-class capability gate: autonomous discovery, not replay
-verification. The honest baseline is the starting rate; the ratchet only
-tightens. A non-zero rate here means the fuzzer found a bug by itself.
+verification. A target-matched oracle finding is not enough to count: the gate
+replays the campaign inputs on pristine state with `replay-judge` and requires
+the judge to confirm a predicate from the fixture's own invariant file. The
+honest baseline is the starting rate; the ratchet only tightens. A non-zero rate
+here means the fuzzer found the bug and the independent judge confirmed it.
 
-Run after `cargo build --release --locked --bin rusty-fuzz`.
+Run after `cargo build --release --locked --bin rusty-fuzz --bin replay-judge`.
 """
 import argparse
 import json
+import re
 import subprocess
 import tempfile
 import time
@@ -26,6 +30,9 @@ FIXTURE_DIR = REPO_ROOT / 'benchmarks/historical/known_vulnerable/fixtures'
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--binary', default='target/release/rusty-fuzz')
+parser.add_argument('--judge', default='target/release/replay-judge',
+                    help='oracle-independent replay judge; a fixture counts as rediscovered only when '
+                         'the judge confirms one of its invariant predicates on the campaign inputs')
 parser.add_argument('--output', type=Path, default=REPO_ROOT / 'benchmarks/results/autonomous-rediscovery')
 parser.add_argument('--max-execs', type=int, default=2000)
 parser.add_argument('--duration-secs', type=int, default=30)
@@ -49,12 +56,17 @@ args = parser.parse_args()
 binary = Path(args.binary)
 if not binary.is_absolute():
     binary = REPO_ROOT / binary
+judge = Path(args.judge)
+if not judge.is_absolute():
+    judge = REPO_ROOT / judge
 if not args.output.is_absolute():
     args.output = REPO_ROOT / args.output
 args.output.mkdir(parents=True, exist_ok=True)
 
 failures = []
 results = []
+if not judge.exists():
+    failures.append(f'replay-judge not found at {judge} (build it with `cargo build --release --locked --bin replay-judge`)')
 
 fixtures = sorted(FIXTURE_DIR.glob('known-*.json')) if FIXTURE_DIR.exists() else []
 if not fixtures:
@@ -100,7 +112,10 @@ allow_synthetic_fallback = true
             'known-read-only-reentrancy': 'abi/ReentrantAttacker.abi.json',
         }
         inv = REPO_ROOT / 'benchmarks/historical/known_vulnerable' / f'{case_id}.invariants.json'
-        if inv.exists() and case_id != 'known-read-only-reentrancy':  # its invariant target (vault) != --contract (attacker)
+        # Reentrancy invariants bind to the victim vault while --contract targets
+        # the attacker entry point; fixture mode accepts that binding because the
+        # vault is a fixture account, and auto-symseed starts at --entry.
+        if inv.exists():
             cmd.extend(['--invariants', str(inv)])
         abi_rel = abi_map.get(case_id)
         if abi_rel:
@@ -158,7 +173,41 @@ allow_synthetic_fallback = true
                 if tgt == fixture_target and any(e in vuln for e in expected):
                     finding_count += 1
 
-        rediscovered = finding_count > 0
+        # A target-matched oracle finding is not enough to count as rediscovered. Generic
+        # heuristics (e.g. `Reentrancy`) fire on the call-trace shape without the real state
+        # violation; replay the campaign inputs on pristine state with the independent judge and
+        # require it to confirm a predicate from this fixture's own invariant file. This is the
+        # same remediation used after the Daedaluzz oracle-inflation bug.
+        judge_predicates = []
+        judge_replayed = 0
+        judge_error = None
+        if finding_count > 0:
+            input_dirs = sorted(p for p in case_dir.glob('.rustyfuzz/runs/*/inputs/inputs') if p.is_dir())
+            if not input_dirs:
+                judge_error = 'no campaign input directory found'
+            elif not inv.exists():
+                judge_error = f'missing invariant file {inv}'
+            else:
+                for inp_dir in input_dirs:
+                    jp = subprocess.run(
+                        [str(judge), '--fixture', str(fixture), '--invariants', str(inv),
+                         '--inputs', str(inp_dir)],
+                        capture_output=True, text=True,
+                    )
+                    if jp.returncode != 0:
+                        tail = (jp.stderr or jp.stdout or '').strip().splitlines()[-1:] or ['']
+                        judge_error = f'replay-judge exit {jp.returncode}: {tail[0]}'
+                        continue
+                    m = re.search(r'judge replayed=(\d+) skipped=(\d+)', jp.stdout)
+                    if m:
+                        judge_replayed += int(m.group(1))
+                    jm = re.search(r'judge_invariants confirmed=(\d+) predicates=\{(.*?)\}', jp.stdout)
+                    if jm:
+                        judge_predicates.extend(re.findall(r'"((?:[^"\\]|\\.)*)"', jm.group(2)))
+                    else:
+                        judge_error = 'replay-judge printed no judge_invariants line'
+        judge_predicates = sorted(set(judge_predicates))
+        rediscovered = finding_count > 0 and len(judge_predicates) > 0
         results.append({
             'case_id': case_id,
             'fixture': str(fixture.relative_to(REPO_ROOT)),
@@ -167,9 +216,16 @@ allow_synthetic_fallback = true
             'finding_count': finding_count,
             'total_findings_any_target': total_findings,
             'finding_kinds': kinds,
+            'judge_replayed': judge_replayed,
+            'judge_confirmed_predicates': judge_predicates,
+            'judge_error': judge_error,
+            'oracle_finding_without_judge_confirmation': finding_count > 0 and not judge_predicates,
             'rediscovered': rediscovered,
         })
-        print(f"  {case_id}: exit={exit_status} findings={finding_count} rediscovered={rediscovered}")
+        print(f"  {case_id}: exit={exit_status} findings={finding_count} "
+              f"judge_predicates={judge_predicates} rediscovered={rediscovered}")
+        if finding_count > 0 and judge_error:
+            failures.append(f'{case_id}: replay-judge failed on oracle findings: {judge_error}')
 
 rediscovered_count = sum(1 for r in results if r['rediscovered'])
 total = len(results)
@@ -186,8 +242,8 @@ report = {
 }
 (args.output / 'measurement.json').write_text(json.dumps(report, indent=2) + '\n')
 
-print(f"\nAutonomous rediscovery: {rediscovered_count}/{total} fixtures found by the fuzzer's own mutator "
-      f"(budget: {args.max_execs} execs / {args.duration_secs}s each, --attacker-harness on).")
+print(f"\nAutonomous rediscovery: {rediscovered_count}/{total} fixtures judge-confirmed on the fuzzer's own "
+      f"campaign inputs (budget: {args.max_execs} execs / {args.duration_secs}s each, --attacker-harness on).")
 if failures:
     for failure in failures:
         print(f'GATE FAILURE: {failure}')

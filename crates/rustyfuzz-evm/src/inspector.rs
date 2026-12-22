@@ -387,7 +387,11 @@ fn expression_depth(expr: &SymbolicExpression) -> usize {
         | SymbolicExpression::Mod(lhs, rhs)
         | SymbolicExpression::And(lhs, rhs)
         | SymbolicExpression::Or(lhs, rhs)
-        | SymbolicExpression::Xor(lhs, rhs) => 1 + expression_depth(lhs).max(expression_depth(rhs)),
+        | SymbolicExpression::Xor(lhs, rhs)
+        | SymbolicExpression::Keccak(lhs, rhs) => {
+            1 + expression_depth(lhs).max(expression_depth(rhs))
+        }
+        SymbolicExpression::Storage(slot) => 1 + expression_depth(slot),
     }
 }
 
@@ -580,8 +584,18 @@ impl<'a, CTX: ContextTr> Inspector<CTX> for CoverageInspector<'a> {
                         }
                     }
                 }
+                // A SLOAD from a symbolic slot (e.g. a mapping keyed by calldata)
+                // carries a symbolic storage-value expression so the SMT solver
+                // can reason about keccak-derived mapping slots.
+                let slot_taint = stack_taint(&self.taint_stack, 0);
+                let slot_expr = stack_expr(&self.symbolic_stack, 0);
                 self.pop_symbolic_operands(1);
-                self.push_symbolic(None, None); // SLOAD result is untainted by default unless explicitly tracked
+                match slot_expr.and_then(|slot| {
+                    bounded_expr(SymbolicExpression::Storage(Box::new(slot)))
+                }) {
+                    Some(expr) => self.push_symbolic(slot_taint, Some(expr)),
+                    None => self.push_symbolic(None, None), // SLOAD result is untainted by default unless explicitly tracked
+                }
             }
             0x5C => {
                 if let Ok(slot_val) = interp.stack.peek(0) {
@@ -915,6 +929,8 @@ impl<'a, CTX: ContextTr> Inspector<CTX> for CoverageInspector<'a> {
 
         // Capture Mapping Derivations for high-fidelity Oracle reasoning
         if opcode == 0x20 {
+            let mut sha3_taint = None;
+            let mut sha3_expression = None;
             if let (Ok(offset), Ok(size)) = (interp.stack.peek(0), interp.stack.peek(1)) {
                 // Industry standard: mappings usually involve 64 bytes (key + base_slot).
                 if size == U256::from(64) {
@@ -934,6 +950,25 @@ impl<'a, CTX: ContextTr> Inspector<CTX> for CoverageInspector<'a> {
                                         self.memory_expression.get(&range.start).cloned();
                                     let base_slot_expression =
                                         self.memory_expression.get(&base_slot_offset).cloned();
+                                    sha3_taint = self
+                                        .memory_taint
+                                        .get(&range.start)
+                                        .cloned()
+                                        .or_else(|| {
+                                            self.memory_taint.get(&base_slot_offset).cloned()
+                                        });
+                                    if key_expression.is_some() || base_slot_expression.is_some() {
+                                        let key_expr = key_expression
+                                            .clone()
+                                            .unwrap_or(SymbolicExpression::Constant(key));
+                                        let base_expr = base_slot_expression
+                                            .clone()
+                                            .unwrap_or(SymbolicExpression::Constant(base_slot));
+                                        sha3_expression = bounded_expr(SymbolicExpression::Keccak(
+                                            Box::new(key_expr),
+                                            Box::new(base_expr),
+                                        ));
+                                    }
 
                                     self.push_waypoint(Waypoint::MappingDerivation {
                                         base_slot,
@@ -949,7 +984,7 @@ impl<'a, CTX: ContextTr> Inspector<CTX> for CoverageInspector<'a> {
                 }
             }
             self.pop_symbolic_operands(2);
-            self.push_symbolic(None, None);
+            self.push_symbolic(sha3_taint, sha3_expression);
         }
 
         self.last_pc = pc;

@@ -285,38 +285,50 @@ pub fn prefix_flip_groups(tx_index: usize, waypoints: &[Waypoint]) -> Vec<Vec<Co
     const MAX_FLIPS: usize = 6;
     const MAX_PREFIX: usize = 64;
     fn symbolic(w: &Waypoint) -> bool {
-        matches!(
-            w,
-            Waypoint::Comparison { lhs_expression, rhs_expression, .. }
-                if lhs_expression.is_some() || rhs_expression.is_some()
-        )
+        match w {
+            Waypoint::Comparison {
+                lhs_expression,
+                rhs_expression,
+                ..
+            } => lhs_expression.is_some() || rhs_expression.is_some(),
+            Waypoint::BranchPath { constraint, .. } => symbolic(constraint),
+            _ => false,
+        }
     }
-    let cmps: Vec<&Waypoint> = waypoints.iter().filter(|w| symbolic(w)).collect();
+    let symbolic_indices: Vec<usize> = waypoints
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| symbolic(w))
+        .map(|(i, _)| i)
+        .collect();
     let mut groups = Vec::new();
     let mut seen_pcs = std::collections::HashSet::new();
     let started = std::time::Instant::now();
     let debug = std::env::var_os("RUSTYFUZZ_DEBUG_PREFIX").is_some();
-    for end in (0..cmps.len()).rev() {
+    for end in (0..symbolic_indices.len()).rev() {
         if groups.len() >= MAX_FLIPS || started.elapsed() > std::time::Duration::from_millis(40) {
             break;
         }
+        let end_wp = symbolic_indices[end];
         let Waypoint::Comparison {
             pc, op, condition, ..
-        } = cmps[end]
+        } = &waypoints[end_wp]
         else {
             continue;
         };
         if !seen_pcs.insert(*pc) {
             continue;
         }
-        let start = end.saturating_sub(MAX_PREFIX);
-        let slice: Vec<Waypoint> = cmps[start..=end].iter().map(|w| (*w).clone()).collect();
+        let start_wp = end_wp.saturating_sub(MAX_PREFIX);
+        // Keep the full waypoint slice (not only comparisons) so mapping
+        // derivations and storage writes before the branch inform the solver.
+        let slice: Vec<Waypoint> = waypoints[start_wp..=end_wp].to_vec();
         let t0 = std::time::Instant::now();
         let solved = smt_solver::solve_path_model(&slice, true);
         if debug {
             eprintln!(
                 "PREFIX cmps={} slice={} pc={} sat={} us={}",
-                cmps.len(),
+                symbolic_indices.len(),
                 slice.len(),
                 pc,
                 solved.is_some(),
@@ -514,6 +526,7 @@ fn solve_expression_to_source(
             None
         }
         SymbolicExpression::And(_, _) | SymbolicExpression::Or(_, _) => None,
+        SymbolicExpression::Keccak(_, _) | SymbolicExpression::Storage(_) => None,
     }
 }
 
@@ -667,7 +680,7 @@ pub mod smt_solver {
     use revm::primitives::U256;
     use std::collections::HashMap;
     use z3::ast::{Ast, Bool, BV};
-    use z3::{SatResult, Solver};
+    use z3::{FuncDecl, SatResult, Solver, Sort};
 
     /// All EVM symbolic values are encoded as 256-bit bitvectors.
     const BV_WIDTH: u32 = 256;
@@ -675,9 +688,19 @@ pub mod smt_solver {
     /// Mapping from `TaintSource` to the z3 symbolic BV that represents it.
     /// Deduplicating by source ensures the same calldata offset maps to the
     /// same BV across multiple waypoints in a path.
+    ///
+    /// `keccak64` is the uninterpreted function for a 64-byte mapping preimage
+    /// (`key || base_slot`). `shas` holds every preimage already seen on this
+    /// path so pairwise injectivity can be asserted, matching the Python
+    /// symbolic executor's keccak model. `axioms` collects soundness axioms
+    /// (injectivity, output floor, and concrete preimages seen in waypoints).
     #[derive(Default)]
     struct SymEnv {
         consts: HashMap<TaintSource, BV>,
+        shas: Vec<BV>,
+        sha_keys: std::collections::HashSet<String>,
+        keccak_terms: HashMap<String, BV>,
+        axioms: Vec<Bool>,
     }
 
     impl SymEnv {
@@ -694,6 +717,76 @@ pub mod smt_solver {
         /// Returns the symbolic consts collected during encoding.
         fn symbolic_consts(&self) -> Vec<(&TaintSource, &BV)> {
             self.consts.iter().collect()
+        }
+
+        /// z3 identifies a function symbol by name and sorts, so constructing
+        /// the declaration each time refers to the same uninterpreted function
+        /// throughout one solver context.
+        fn keccak_decl() -> FuncDecl {
+            let domain = Sort::bitvector(512);
+            let range = Sort::bitvector(256);
+            FuncDecl::new("keccak64", &[&domain], &range)
+        }
+
+        fn storage_decl() -> FuncDecl {
+            let domain = Sort::bitvector(256);
+            let range = Sort::bitvector(256);
+            FuncDecl::new("storage_value", &[&domain], &range)
+        }
+
+        /// Encode `keccak256(key || base)` with a per-length uninterpreted
+        /// function. Adds the output floor axiom, injectivity against every
+        /// earlier preimage of the same length on this path, and returns the
+        /// hash expression. A concrete preimage (both operands constant) is
+        /// not hashed here because it is registered through
+        /// `record_known_mapping` with its real derived slot.
+        fn keccak64(&mut self, key: BV, base: BV) -> BV {
+            let x = key.concat(&base);
+            let f = Self::keccak_decl();
+            let result = f.apply(&[&x]).as_bv().expect("keccak64 returns a BV");
+            let floor = u256_to_bv(&(U256::ONE << 160));
+            self.axioms.push(result.bvuge(&floor));
+
+            let key_id = x.to_string();
+            if self.sha_keys.insert(key_id.clone()) {
+                for y in &self.shas {
+                    let fy = f.apply(&[y]).as_bv().expect("keccak64 returns a BV");
+                    // Equal hashes iff equal preimages for same-length symbolic
+                    // preimages. Without this, unrelated mapping keys collide.
+                    self.axioms
+                        .push(result.eq(&fy).eq(&x.eq(y)));
+                }
+                self.shas.push(x);
+            }
+            if let Some(cached) = self.keccak_terms.get(&key_id) {
+                return cached.clone();
+            }
+            self.keccak_terms.insert(key_id, result.clone());
+            result
+        }
+
+        /// Registers a concrete mapping derivation observed on the executed
+        /// path: `keccak(key || base) == derived`. Together with injectivity,
+        /// a symbolic key forced to produce `derived` must equal `key`.
+        fn record_known_mapping(&mut self, key: U256, base: U256, derived: U256) {
+            let x = u256_to_bv(&key).concat(&u256_to_bv(&base));
+            let f = Self::keccak_decl();
+            let result = f.apply(&[&x]).as_bv().expect("keccak64 returns a BV");
+            self.axioms.push(result.eq(&u256_to_bv(&derived)));
+            let floor = u256_to_bv(&(U256::ONE << 160));
+            self.axioms.push(result.bvuge(&floor));
+            let key_id = x.to_string();
+            if self.sha_keys.insert(key_id.clone()) {
+                // Do not add an injectivity axiom against itself; add this
+                // concrete preimage so later symbolic preimages compare to it.
+                self.shas.push(x);
+            }
+            self.keccak_terms.insert(key_id, result);
+        }
+
+        fn storage_value(&mut self, slot: BV) -> BV {
+            let f = Self::storage_decl();
+            f.apply(&[&slot]).as_bv().expect("storage_value returns a BV")
         }
     }
 
@@ -769,7 +862,48 @@ pub mod smt_solver {
             SymbolicExpression::Or(lhs, rhs) => {
                 Some(encode_expression(lhs, env)?.bvor(&encode_expression(rhs, env)?))
             }
+            SymbolicExpression::Keccak(key, base) => {
+                let key = encode_expression(key, env)?;
+                let base = encode_expression(base, env)?;
+                Some(env.keccak64(key, base))
+            }
+            SymbolicExpression::Storage(slot) => {
+                let slot = encode_expression(slot, env)?;
+                Some(env.storage_value(slot))
+            }
         }
+    }
+
+    /// Records context carried by non-boolean waypoints (currently mapping
+    /// derivations) into the symbolic environment. Returns true when the
+    /// waypoint was consumed this way.
+    fn record_context_waypoint(waypoint: &Waypoint, env: &mut SymEnv) -> bool {
+        if let Waypoint::MappingDerivation {
+            base_slot,
+            key,
+            derived_slot,
+            key_expression,
+            base_slot_expression,
+        } = waypoint
+        {
+            env.record_known_mapping(
+                *key,
+                *base_slot,
+                U256::from_be_bytes(derived_slot.0),
+            );
+            // Also encode the symbolic derivation term when expressions are
+            // available, so it joins the pairwise injectivity constraints.
+            if let (Some(key_expr), Some(base_expr)) = (key_expression, base_slot_expression) {
+                if let (Some(k), Some(b)) = (
+                    encode_expression(key_expr, env),
+                    encode_expression(base_expr, env),
+                ) {
+                    let _ = env.keccak64(k, b);
+                }
+            }
+            return true;
+        }
+        false
     }
 
     /// Encode an EVM comparison opcode as a z3 Bool. Opcode mapping mirrors
@@ -872,6 +1006,12 @@ pub mod smt_solver {
 
         for (idx, waypoint) in waypoints.iter().enumerate() {
             let is_last = idx + 1 == waypoints.len();
+            if record_context_waypoint(waypoint, &mut env) {
+                if is_last && flip_last {
+                    return None;
+                }
+                continue;
+            }
             let flip_target = encode_flip_target(waypoint, &mut env)?;
             let asserted = if is_last && flip_last {
                 flip_target
@@ -879,6 +1019,9 @@ pub mod smt_solver {
                 flip_target.not()
             };
             solver.assert(&asserted);
+        }
+        for axiom in &env.axioms {
+            solver.assert(axiom);
         }
 
         if solver.check() != SatResult::Sat {
@@ -923,6 +1066,12 @@ pub mod smt_solver {
         let mut env = SymEnv::default();
         for (idx, waypoint) in waypoints.iter().enumerate() {
             let is_last = idx + 1 == waypoints.len();
+            if record_context_waypoint(waypoint, &mut env) {
+                if is_last && flip_last {
+                    return None;
+                }
+                continue;
+            }
             // Prefix constraints we cannot encode are skipped (a weaker path condition still
             // yields candidates); only the flip target itself must be encodable.
             let flip_target = match encode_flip_target(waypoint, &mut env) {
@@ -936,6 +1085,9 @@ pub mod smt_solver {
                 flip_target.not()
             };
             solver.assert(&asserted);
+        }
+        for axiom in &env.axioms {
+            solver.assert(axiom);
         }
         if solver.check() != SatResult::Sat {
             return None;
@@ -1289,24 +1441,68 @@ mod smt_tests {
         );
     }
 
-    /// Keccak-derived `MappingDerivation` waypoint has no boolean encoding
-    /// in this integration → solver returns `None` (honest ceiling).
+    /// A bare mapping derivation has no boolean flip target, so a single
+    /// such waypoint still returns `None`; but a comparison over a keccak
+    /// mapping expression is solved using the known concrete preimage and
+    /// the injectivity axiom (key must equal the concrete key).
     #[test]
-    fn test_smt_returns_none_for_keccak() {
-        use revm::primitives::B256;
-        let waypoint = Waypoint::MappingDerivation {
-            base_slot: U256::from(0xdead_beef_u64),
-            key: U256::from(0x42),
-            derived_slot: B256::ZERO,
-            key_expression: Some(SymbolicExpression::Source(TaintSource::Calldata(0))),
-            base_slot_expression: None,
-        };
+    fn test_smt_solves_keccak_mapping_key() {
+        use revm::primitives::{keccak256, B256};
+        let concrete_key = U256::from(7);
+        let base_slot = U256::ZERO;
+        let mut preimage = [0u8; 64];
+        preimage[..32].copy_from_slice(&concrete_key.to_be_bytes::<32>());
+        preimage[32..].copy_from_slice(&base_slot.to_be_bytes::<32>());
+        let derived_slot = B256::from(keccak256(preimage));
+        let derived_u256 = U256::from_be_bytes(derived_slot.0);
 
-        let result = smt_solver::solve_path_constraint_smt(std::slice::from_ref(&waypoint), true);
-        assert!(
-            result.is_none(),
-            "keccak/mapping constraints are unsupported; solver must return None"
+        let derivation = Waypoint::MappingDerivation {
+            base_slot,
+            key: concrete_key,
+            derived_slot,
+            key_expression: Some(SymbolicExpression::Source(TaintSource::Calldata(0))),
+            base_slot_expression: Some(SymbolicExpression::Constant(base_slot)),
+        };
+        let comparison = comparison_waypoint(
+            0x14, // EQ
+            U256::ZERO,
+            derived_u256,
+            Some(SymbolicExpression::Keccak(
+                Box::new(SymbolicExpression::Source(TaintSource::Calldata(0))),
+                Box::new(SymbolicExpression::Constant(base_slot)),
+            )),
+            Some(SymbolicExpression::Constant(derived_u256)),
+            false,
         );
+
+        let bytes = smt_solver::solve_path_constraint_smt(&[derivation, comparison], true)
+            .expect("mapping key constraint is SAT via known preimage");
+        let arr: [u8; 32] = bytes.as_slice().try_into().expect("32 bytes");
+        assert_eq!(
+            U256::from_be_bytes(arr),
+            concrete_key,
+            "keccak(key || base) == derived must solve key to the known preimage key"
+        );
+    }
+
+    /// The keccak output floor axiom must make `keccak(...) < 2^160` UNSAT:
+    /// a real keccak256 result never lands in the small plain-slot range.
+    #[test]
+    fn test_smt_keccak_floor_axiom_blocks_small_slot_collision() {
+        let floor = U256::ONE << 160;
+        let waypoint = comparison_waypoint(
+            0x10, // LT
+            U256::ZERO,
+            floor,
+            Some(SymbolicExpression::Keccak(
+                Box::new(SymbolicExpression::Source(TaintSource::Calldata(0))),
+                Box::new(SymbolicExpression::Constant(U256::ZERO)),
+            )),
+            Some(SymbolicExpression::Constant(floor)),
+            false, // currently false; flip target is keccak(...) < 2^160
+        );
+        let result = smt_solver::solve_path_constraint_smt(&[waypoint], true);
+        assert!(result.is_none(), "keccak output below the floor must be UNSAT");
     }
 
     /// End-to-end: `ConcolicSolver::solve_hint` with `smt` feature should

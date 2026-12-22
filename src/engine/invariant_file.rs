@@ -120,21 +120,38 @@ impl InvariantFile {
         Self::from_json(&text).with_context(|| format!("in invariant file {}", path.display()))
     }
 
+    /// Address declared as the `target` field of the invariant file.
+    pub fn declared_target(&self) -> anyhow::Result<Address> {
+        Address::from_str(&self.target).with_context(|| {
+            format!(
+                "invariant file target is not a valid address: {}",
+                self.target
+            )
+        })
+    }
+
     /// Ensures symbol bindings are scoped to the campaign's actual target.
     pub fn validate_target(&self, expected: Option<Address>) -> anyhow::Result<()> {
+        self.validate_target_allowing(expected, &[])
+    }
+
+    /// Like [`validate_target`], but also accepts a declared target that is one
+    /// of `allowed_contracts`. A fixture campaign can fuzz an attacker entry
+    /// contract while its invariant reads the victim contract the attacker
+    /// calls; that victim is a real fixture account, not a typo.
+    pub fn validate_target_allowing(
+        &self,
+        expected: Option<Address>,
+        allowed_contracts: &[Address],
+    ) -> anyhow::Result<()> {
         let expected = expected.ok_or_else(|| {
             anyhow!(
                 "an invariant file requires --contract or config target_contract so its \
                  symbol bindings can be checked against the campaign target"
             )
         })?;
-        let declared = Address::from_str(&self.target).with_context(|| {
-            format!(
-                "invariant file target is not a valid address: {}",
-                self.target
-            )
-        })?;
-        if declared != expected {
+        let declared = self.declared_target()?;
+        if declared != expected && !allowed_contracts.contains(&declared) {
             return Err(anyhow!(
                 "invariant file target {} does not match fuzz target {}; \
                  the symbols would bind to a different contract",

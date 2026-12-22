@@ -103,6 +103,13 @@ pub struct Binding {
     /// `getReserves()` on the Basin Well returns `uint256[]`; a predicate reads one
     /// element at a time, so the binding names which. Zero for every other kind.
     pub word_index: u16,
+    /// Optional single `address` argument for a `return_value` call re-read.
+    ///
+    /// A dependent-contract view like `token.balanceOf(well)` needs the account
+    /// to query. The manifest's `owner` (or `call_arg`) sets it explicitly; when
+    /// absent it defaults to the manifest `target`, the same default the Python
+    /// symbolic executor uses for a non-target entry contract.
+    pub call_arg: Option<[u8; 20]>,
 }
 
 impl Binding {
@@ -250,6 +257,10 @@ pub struct RawBinding {
     /// Which return word to read when the function returns several.
     #[serde(default)]
     pub word_index: Option<u16>,
+    /// Optional `address` argument for a `return_value` call (JSON field `owner`
+    /// or `call_arg`). Defaults to the manifest target when omitted.
+    #[serde(default, alias = "owner")]
+    pub call_arg: Option<String>,
 }
 
 impl BindingManifest {
@@ -361,6 +372,15 @@ fn resolve_one(symbol: &str, raw: &RawBinding, address: [u8; 20]) -> Result<Bind
         None => address,
     };
 
+    let call_arg = if matches!(kind, BindingKind::ReturnValue) {
+        match raw.call_arg.as_deref() {
+            Some(text) => Some(parse_address(text)?),
+            None => Some(address),
+        }
+    } else {
+        None
+    };
+
     Ok(Binding {
         address: call_address,
         kind,
@@ -369,6 +389,7 @@ fn resolve_one(symbol: &str, raw: &RawBinding, address: [u8; 20]) -> Result<Bind
         width_bits,
         keys,
         word_index: raw.word_index.unwrap_or(0),
+        call_arg,
     })
 }
 

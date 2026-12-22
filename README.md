@@ -13,10 +13,14 @@ Status boundaries:
 Reliability changes and their remaining limits are tracked in
 [docs/SECURITY.md](docs/SECURITY.md).
 
-- **Verification snapshot (2026-12-06)**: `main` CI passed; the autonomous
-  offline-fixture gate reported 5/5 target-matched findings. This is not a
-  5/5 confirmed-vulnerability result or evidence of discovery on live
-  protocols. See [production readiness](docs/PRODUCTION_READINESS.md) and
+- **Verification snapshot (2026-12-22)**: the autonomous offline-fixture gate
+  requires the replay judge to confirm a fixture's invariant on the campaign
+  inputs and reports 5/5 judge-confirmed fixtures. `known-read-only-reentrancy`
+  is confirmed after the judge gained nested-call return resolution and live
+  re-read of unrecorded view symbols (`token.balanceOf(vault)`), and
+  auto-symseed now starts at the attacker entry contract. This is a curated
+  offline-fixture result, not proof of discovery on live protocols. See
+  [production readiness](docs/PRODUCTION_READINESS.md) and
   [benchmarking](docs/BENCHMARKING.md) for scope and limitations.
 - **Working today**: EVM fuzzing campaigns (bounded/unbounded), semantic
   input identity with corpus deduplication, snapshot state exploration,
@@ -1042,7 +1046,7 @@ docs/
 - **SVM**: Intentionally unsupported and excluded from the production EVM path.
 - **SGX**: Unsupported status shim only.
 - **LLM guidance**: Scaffolding present but inert unless explicitly integrated.
-- **SMT solver (z3)**: Behind the `smt` feature; discharges linear-arithmetic + bitwise + comparison path constraints over 256-bit symbolic calldata. Keccak/mappings unsupported (z3 has no keccak theory). Deterministic taint-guided heuristic remains the default when `smt` is off.
+- **SMT solver (z3)**: Behind the `smt` feature; discharges linear-arithmetic + bitwise + comparison path constraints over 256-bit symbolic calldata/caller/callvalue/storage. Keccak is modeled as an uninterpreted function with floor, pairwise-injectivity and known-preimage axioms, and storage reads as an uninterpreted function over the slot; it is not a bit-level keccak theory. Deterministic taint-guided heuristic remains the default when `smt` is off.
 - **Symbolic execution**: Not full symbolic execution; bounded concolic assistance (deterministic by default, SMT-backed when `smt` feature is on).
 - **Keccak preimage solving**: Not implemented.
 - **Dynamic array constraint solving**: Partial; offset tables are repaired for simple cases.

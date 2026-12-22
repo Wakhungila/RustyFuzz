@@ -91,9 +91,13 @@ single-process loop and brokered workers import them as transactions through
 the real harness. `RUSTYFUZZ_SYMSEED_JOBS` limits the BFS worker count.
 
 Known limits: unsupported constructs drop the path (loops past the step cap,
-symbolic memory offsets, CREATE, delegatecall semantics, ETH value, callees past
-the depth cap). Unsupported paths fall back to a havoc model for external calls
-where applicable.
+symbolic memory offsets, callees past the depth cap). DELEGATECALL and CALLCODE
+dispatch the implementation code against the caller's own storage; CREATE and
+CREATE2 return a fresh constrained 160-bit address but do not model constructor
+effects or deployed code, and later calls to that address are havoced. ETH value
+is tracked as a symbolic amount and in call records, but account balances and
+transfers are not modeled. Unsupported paths fall back to a havoc model for
+external calls where applicable.
 
 ### 2.5 Multi-contract dispatch and same-address re-entry
 
@@ -185,23 +189,44 @@ benchmark document.
 | negative control erc20-owner-mint | access_control, erc20_accounting | 0 |
 | negative control amm-balanced-swap | reserve_product | 0 |
 
-On the safe ERC-20 control, the symbolic stage still emitted 2 candidate seeds;
-the judge rejected both. The Daedaluzz subset gate (mazes 0 and 3, seeds 1-2,
-60 s) passed after the symexec change: judge-confirmed union 6 (floor 3), no
-oracle-claimed bug rejected by the judge.
+On 2026-12-21 the safe ERC-20 control emitted 2 candidate seeds that the judge
+rejected. The cause was a symbolic keccak collision: the solver aliased an
+`approve` allowance write to an unrelated `transferFrom` allowance read. The
+fix adds pairwise keccak injectivity between symbolic preimages on each path.
+The safe control now emits 0 seeds, the 3 positives are unchanged, and the
+Daedaluzz subset gate (mazes 0 and 3, seeds 1-2, 60 s) passed after the fix:
+judge-confirmed union 6 (floor 3), no oracle-claimed bug rejected by the judge.
 
-### 3.3 Real-incident pilot (DeFiHackLabs)
+The autonomous discovery gate also requires judge confirmation on the campaign
+inputs now. It confirms 4 of 5 curated fixtures: bridge replay, mint inflation,
+flashloan price manipulation, and proxy takeover. On the fifth fixture,
+`known-read-only-reentrancy`, the live attacker-harness campaign produced 48
+target-matched `Reentrancy` records, but the judge replayed 25 inputs and
+confirmed 0 predicates (the `vaultRemainsSolvent` check needs the nested
+`STATICCALL` return value). The CI ratchet is 4.
 
-The manifest resolves 401 of 910 incidents offline. A pilot ran 5 Ethereum
-mainnet and 5 BSC incidents with archive RPC, 30 s and 2,500 executions each, no
-ABI, no invariants and no symbolic seeding: 10/10 campaigns ran (exit 0), 0
-findings. The full 401-incident sweep was not run.
+### 3.3 Real-incident sweep (DeFiHackLabs)
+
+The manifest resolves 401 of 910 incidents offline. An earlier pilot ran 5
+Ethereum mainnet and 5 BSC incidents (30 s, 2,500 executions, no ABI, no
+invariants, no symbolic seeding): 10/10 campaigns ran, 0 findings. A wider sweep
+ran 25 resolved incidents per chain on Ethereum mainnet and BSC with archive
+RPC, 45 s and 5,000 executions each, same minimal inputs. All 25 BSC campaigns
+exited 0 with 0 findings. On mainnet, 21 campaigns exited 0, 3 ended at the
+duration limit (exit 55), and 1 was killed at the 165 s runner timeout. Six
+mainnet incidents produced at least one oracle finding record at the target
+address (JAY 2 UnintendedPanic, TINU 24 Reentrancy, Pawnfi 1 UnintendedPanic,
+Conic02 1 PriceManipulation, Conic 1 Reentrancy, Balancer 12 Reentrancy). These
+records are not replay-verified and are not compared with the historical
+exploits. The remaining incidents and the other chains were not run.
 
 ## 4. Limits
 
 - **No live finding.** No independently verified novel finding on a live
   protocol is documented. The evidence is synthetic mazes, five small fixtures
-  written in this repo, and 10 pilot incidents with zero findings.
+  written in this repo, and a 50-incident DeFiHackLabs sweep (25 mainnet, 25
+  BSC) with 6 mainnet target-matched oracle finding records, none verified as
+  the historical exploit, and 0 findings on BSC.
 - **One benchmark lead.** The Daedaluzz lead comes from symbolic seeding on a
   49-cell state space with hand-supplied invariants. Daedaluzz has no loops, no
   external calls and a tiny state. Both tools found fewer than half the 210
@@ -210,13 +235,22 @@ findings. The full 401-incident sweep was not run.
   The replay bridge and read-only reentrancy fixtures still use hand-written
   invariants. The templates are not yet wired into `--auto-symseed` without a
   file.
-- **Judge rule for nested return values.** A `return_value` symbol resolves only
-  from top-level transaction outputs, so the read-only reentrancy witness found
-  by the symbolic stage is not judge-confirmed.
+- **Judge return-value rule.** A `return_value` symbol resolves from recorded
+  call outputs (including nested successful calls) and, when no matching call
+  output exists, by re-reading the view call on post-transaction state with an
+  optional single address argument (`owner`/`call_arg`, defaulting to the
+  manifest target). The read-only reentrancy fixture (`token.balanceOf(vault)`)
+  is now judge-confirmed on campaign inputs. Calls with more than one dynamic
+  argument are still outside this re-read path.
 - **Symbolic executor.** Dynamic types are limited (single-level, concrete
-  length); CREATE/CREATE2, delegatecall semantics, ETH value, symbolic memory
-  offsets, and loops past the step cap are unsupported. External calls past the
-  depth cap use a havoc model.
+  length); CREATE/CREATE2 constructor effects and deployed code are not modeled
+  (a fresh constrained address is returned); ETH value is recorded but balances
+  are not modeled; symbolic memory offsets and loops past the step cap are
+  unsupported. DELEGATECALL/CALLCODE dispatch the target code against caller
+  storage. External calls past the depth cap use a havoc model. Symbolic keccak
+  is an uninterpreted function with known-preimage, floor and injectivity axioms,
+  not a cryptographic model; unrelated symbolic preimages are kept distinct, but
+  a concrete-string hash not registered in advance is not computed by the solver.
 - **DeFiHackLabs.** The pilot used a small budget and no per-incident invariants
   or ABI, so 0/10 is a tooling baseline, not a rate estimate.
 
@@ -248,11 +282,11 @@ python3 scripts/bench/daedaluzz.py --daedaluzz <clone> --ityfuzz <binary> \
 ## 7. Next steps
 
 1. Run RustyFuzz on one authorized target from [TARGETS.md](TARGETS.md) (Nado is
-   the first candidate) with a real fork and a harness.
-2. Make replay-judge resolve nested-call return values, then re-check the
-   read-only reentrancy fixture.
-3. Log symbolic-seed counts per run to explain maze 0 losses and maze 4 drift.
-4. Extend templates (replay protection, solvency via cross-contract views) and
+   the first candidate) with a real fork and a harness; a local Nado harness
+   bootstrapped in `targets/nado/`, but no live-protocol campaign or finding is
+   claimed yet.
+2. Log symbolic-seed counts per run to explain maze 0 losses and maze 4 drift.
+3. Extend templates (replay protection, solvency via cross-contract views) and
    wire template generation into the auto-symseed path.
 5. Run the full DeFiHackLabs sweep with a real time budget and per-incident
    invariants.

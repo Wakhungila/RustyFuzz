@@ -118,6 +118,7 @@ class Symbol:
         child = Path({})
         child.init, child.wlog = init0, list(wlog0)
         child.cons, child.nfresh = list(p.cons), p.nfresh
+        child.shas = list(p.shas)
         # Same nested-call bookkeeping as dispatch_call: forget call_target's own prior-path entry
         # (we're about to give the callee its real current one via init0/wlog0 above) but keep every
         # OTHER account's in-flight state, in case the callee itself dispatches further.

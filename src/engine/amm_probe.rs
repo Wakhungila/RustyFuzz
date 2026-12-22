@@ -36,6 +36,7 @@ pub fn probe_reserves(db: &mut Db, block: &BlockEnv, pool: Address) -> Option<Ve
         U256::ZERO,
         pool,
         false,
+        None,
     )
     .ok()?;
     match run.result {

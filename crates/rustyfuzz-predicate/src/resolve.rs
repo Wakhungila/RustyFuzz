@@ -38,13 +38,13 @@ pub struct ReadRecord {
     pub value: [u8; 32],
 }
 
-/// One successful **top-level** call output observed during the sequence.
+/// One successful call output observed during the sequence.
 ///
-/// This is what makes a `return_value` binding resolvable from recorded evidence: the
-/// return data of the transaction the sequence itself issued. Internal calls are
-/// deliberately excluded — a single transaction can call the same function many times
-/// internally, so an internal record would make "the value the call returned"
-/// ambiguous. A top-level call is unique per transaction by construction.
+/// This is what makes a `return_value` binding resolvable from recorded evidence:
+/// the return data of the transaction the sequence itself issued (top-level) or of
+/// a successful nested call it made, such as `token.balanceOf(vault)` inside a
+/// reentrancy callback. Top-level records are ordered first by the caller so a
+/// transaction's own output always wins over a nested call with the same selector.
 ///
 /// `selector` is stored as a 32-byte word with the 4-byte selector in the last four
 /// bytes, matching how a `return_value` binding encodes it in its `slot` field.
@@ -58,8 +58,8 @@ pub struct CallOutputRecord {
 }
 
 impl CallOutputRecord {
-    /// Builds the record from one observed top-level call. Callers filter for success
-    /// and top-level shape; this only normalises the encoding.
+    /// Builds the record from one observed successful call. Callers filter for success
+    /// and call shape; this only normalises the encoding.
     pub fn new(tx_index: usize, address: [u8; 20], input: &[u8], output: &[u8]) -> Self {
         Self {
             tx_index,
@@ -232,6 +232,19 @@ pub trait StateReader {
             None
         }
     }
+
+    /// Return word `word_index` of a call that takes an optional single address
+    /// argument. Defaults to the argument-free read so existing readers keep
+    /// working.
+    fn read_return_with_arg(
+        &mut self,
+        address: [u8; 20],
+        selector: [u8; 4],
+        word_index: u16,
+        _call_arg: Option<[u8; 20]>,
+    ) -> Option<[u8; 32]> {
+        self.read_return_word(address, selector, word_index)
+    }
 }
 
 /// A reader that refuses every read, for tests and for offline replay of a trace that
@@ -395,7 +408,12 @@ impl<'a> Resolver<'a> {
                 return Err(Unresolved::ReReadBudgetExhausted);
             }
             let selector = selector_from_slot(&binding.slot);
-            return match reader.read_return_word(binding.address, selector, binding.word_index) {
+            return match reader.read_return_with_arg(
+                binding.address,
+                selector,
+                binding.word_index,
+                binding.call_arg,
+            ) {
                 Some(word) => self.extract_from(binding, &word, Provenance::ReRead),
                 None => Err(Unresolved::NoReturnValue {
                     address: crate::binding::hex(&binding.address),
@@ -1205,5 +1223,88 @@ mod tests {
             .resolve(&sym("flag"), &mut reader, &mut budget)
             .expect("resolves");
         assert_eq!(resolved.value, Int256::from_u64(4));
+    }
+
+    struct RecordingReturnReader {
+        word: [u8; 32],
+        calls: Vec<(Option<[u8; 20]>, [u8; 4], u16)>,
+    }
+
+    impl StateReader for RecordingReturnReader {
+        fn read_slot(&mut self, _address: [u8; 20], _slot: [u8; 32]) -> Option<[u8; 32]> {
+            None
+        }
+
+        fn read_return_with_arg(
+            &mut self,
+            _address: [u8; 20],
+            selector: [u8; 4],
+            word_index: u16,
+            call_arg: Option<[u8; 20]>,
+        ) -> Option<[u8; 32]> {
+            self.calls.push((call_arg, selector, word_index));
+            Some(self.word)
+        }
+    }
+
+    #[test]
+    fn a_return_value_re_read_passes_the_explicit_address_argument() {
+        let bindings = manifest_for(
+            r#"{
+                "target": "0x00000000000000000000000000000000000000aa",
+                "symbols": {
+                    "holding": { "kind": "return_value", "slot": "0x70a08231",
+                                 "call_target": "0x00000000000000000000000000000000000000bb",
+                                 "owner": "0x00000000000000000000000000000000000000cc",
+                                 "offset_bits": 0, "width_bits": 256 }
+                }
+            }"#,
+        );
+        let resolver = Resolver::new(&bindings, &[], &[], 0);
+        let mut reader = RecordingReturnReader {
+            word: word_of(300),
+            calls: Vec::new(),
+        };
+        let mut budget = ReReadBudget::new(4);
+
+        let resolved = resolver
+            .resolve(&sym("holding"), &mut reader, &mut budget)
+            .expect("re-read resolves");
+        assert_eq!(resolved.value, Int256::from_u64(300));
+        assert_eq!(resolved.provenance, Provenance::ReRead);
+        assert_eq!(reader.calls.len(), 1);
+        assert_eq!(reader.calls[0].0, Some(addr(0xcc)));
+        assert_eq!(reader.calls[0].1, [0x70, 0xa0, 0x82, 0x31]);
+        assert_eq!(reader.calls[0].2, 0);
+        assert_eq!(budget.remaining(), 3);
+    }
+
+    #[test]
+    fn a_return_value_re_read_defaults_to_the_manifest_target() {
+        let bindings = manifest_for(
+            r#"{
+                "target": "0x00000000000000000000000000000000000000aa",
+                "symbols": {
+                    "holding": { "kind": "return_value", "slot": "0x70a08231",
+                                 "call_target": "0x00000000000000000000000000000000000000bb",
+                                 "offset_bits": 0, "width_bits": 256 }
+                }
+            }"#,
+        );
+        let resolver = Resolver::new(&bindings, &[], &[], 0);
+        let mut reader = RecordingReturnReader {
+            word: word_of(7),
+            calls: Vec::new(),
+        };
+        let mut budget = ReReadBudget::new(4);
+
+        resolver
+            .resolve(&sym("holding"), &mut reader, &mut budget)
+            .expect("re-read resolves");
+        assert_eq!(
+            reader.calls[0].0,
+            Some(addr(0xaa)),
+            "the default argument is the manifest target, not call_target"
+        );
     }
 }

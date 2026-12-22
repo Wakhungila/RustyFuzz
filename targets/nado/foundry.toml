@@ -1,0 +1,31 @@
+[profile.default]
+src = "contracts"
+test = "test"
+out = "out"
+libs = ["lib", "node_modules"]
+solc_version = "0.8.13"
+optimizer = true
+optimizer_runs = 800
+evm_version = "london"
+# Embed creation bytecode in the test artifact instead of emitting
+# vm.deployCode calls (dynamic test linking), which the Rust runner does not implement.
+dynamic_test_linking = false
+remappings = [
+    "forge-std/=lib/forge-std/src/",
+    "contracts/=contracts/",
+]
+fs_permissions = [{ access = "read", path = "./" }]
+
+# Same per-file settings as nado-contracts/core/hardhat.config.ts.
+additional_compiler_profiles = [
+    { name = "lowruns", optimizer = true, optimizer_runs = 50 },
+]
+compilation_restrictions = [
+    { paths = "contracts/Endpoint.sol", optimizer_runs = 50 },
+    { paths = "contracts/Clearinghouse.sol", optimizer_runs = 50 },
+]
+
+[profile.default.invariant]
+runs = 16
+depth = 30
+fail_on_revert = false

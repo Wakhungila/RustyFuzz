@@ -255,7 +255,17 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 let invariants_path = std::path::Path::new(path);
                 let file =
                     rusty_fuzz::engine::invariant_file::InvariantFile::load(invariants_path)?;
-                file.validate_target(target_contract)?;
+                // In fixture mode, invariant symbols may name a victim contract
+                // while --contract targets the attacker entry point. Any account
+                // present in the fixture is a valid binding scope.
+                let mut allowed_contracts = Vec::new();
+                if let Some(fixture_path) = fixture.as_deref() {
+                    let state = rusty_fuzz::engine::executable_fixture::ExecutableFixture::load_for_fuzz(
+                        std::path::Path::new(fixture_path),
+                    )?;
+                    allowed_contracts.extend(state.accounts.iter().map(|a| a.address));
+                }
+                file.validate_target_allowing(target_contract, &allowed_contracts)?;
                 file.build_registry()?;
             }
             println!(

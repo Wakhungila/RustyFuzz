@@ -971,6 +971,27 @@ fn spawn_auto_symseed(config: &Config, budget_secs: u64) -> Option<AutoSymseedPr
     if let Some(invariants) = config.predicate_invariants.as_deref() {
         command.arg("--invariants").arg(abs(invariants));
     }
+    // When the campaign fuzzes an entry contract that differs from the
+    // fixture's own target (for example an attacker harness whose callbacks
+    // drive the victim), symbolic execution must start at that entry contract.
+    if let (Some(target), Ok(text)) = (
+        config.target_contract,
+        std::fs::read_to_string(fixture),
+    ) {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+            let fixture_target = json
+                .get("target")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<revm::primitives::Address>().ok());
+            if fixture_target.is_some_and(|t| t != target) {
+                command
+                    .arg("--entry")
+                    .arg(format!("{target:#x}"))
+                    .arg("--entry-abi")
+                    .arg(abs(abi));
+            }
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

@@ -51,6 +51,62 @@ impl StateReader for ChainStateReader<'_> {
             .ok()
             .map(|value| value.to_be_bytes())
     }
+
+    /// Re-reads a `return_value` symbol by executing a read-only call on a
+    /// clone of the post-transaction state. Used when no recorded call output
+    /// matches the binding (e.g. a view call the transaction sequence never
+    /// made, such as `token.balanceOf(vault)` inside a reentrancy invariant).
+    fn read_return_with_arg(
+        &mut self,
+        address: [u8; 20],
+        selector: [u8; 4],
+        word_index: u16,
+        call_arg: Option<[u8; 20]>,
+    ) -> Option<[u8; 32]> {
+        use crate::common::types::{ChainState, SingletonTx};
+        use rustyfuzz_evm::dataflow::DataflowRegistry;
+        use rustyfuzz_evm::executor::EvmExecutor;
+        use rustyfuzz_evm::inspector::MAP_SIZE;
+        let ChainState::Evm(db) = self.state;
+        let mut input = selector.to_vec();
+        if let Some(arg) = call_arg {
+            let mut word = [0u8; 32];
+            word[12..].copy_from_slice(&arg);
+            input.extend_from_slice(&word);
+        }
+        let mut state = ChainState::Evm(db.clone());
+        let mut block = crate::evm::fork::create_offline_fallback_block_env(0);
+        let mut coverage = vec![0u8; MAP_SIZE];
+        let mut dataflow = DataflowRegistry::new();
+        let mut waypoints = Vec::new();
+        let tx = SingletonTx {
+            caller: revm::primitives::Address::from([0xaa; 20]),
+            to: revm::primitives::Address::from(address),
+            value: revm::primitives::U256::ZERO,
+            input,
+            is_victim: false,
+        };
+        let result = EvmExecutor::exploration()
+            .execute_with_result(
+                &mut state,
+                &mut block,
+                &tx,
+                &mut coverage,
+                &mut dataflow,
+                &mut waypoints,
+                0,
+            )
+            .ok()?;
+        if result.status != rustyfuzz_evm::execution::ExecutionStatus::Success {
+            return None;
+        }
+        let start = usize::from(word_index) * 32;
+        let end = start.checked_add(32)?;
+        let word = result.output.get(start..end)?;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(word);
+        Some(out)
+    }
 }
 
 /// Adapts the campaign's storage diffs into the predicate layer's record shape.
@@ -88,34 +144,55 @@ pub(crate) fn reads_from(reads: &[crate::common::types::StorageAccess]) -> Vec<R
 }
 
 /// Adapts one transaction's observed calls into the predicate layer's call-output
-/// records: at most one per transaction, the successful top-level call's output.
+/// records: the successful top-level call (if any) plus successful nested
+/// CALL/STATICCALL/DELEGATECALL/CALLCODE frames.
 ///
 /// This is what makes a `return_value` binding resolvable from replay-derivable
-/// evidence. The filters mirror what execution records: a transaction has exactly one
-/// top-level call, so "the output of tx *i*" is unambiguous; failed calls are dropped
-/// because a reverted call has no meaningful return data; and `CallKind::Transaction`
-/// marks the top-level frame.
+/// evidence, including dependent-contract reads such as `token.balanceOf(vault)`
+/// that only happen inside a nested call. Failed calls are dropped because a
+/// reverted call has no meaningful return data. Top-level records are ordered
+/// first so a top-level transaction output always wins over a nested call with
+/// the same selector; remaining records are newest-first.
 pub(crate) fn call_outputs_from(
     call_trace: &[crate::common::types::CallObservation],
     tx_index: usize,
 ) -> Vec<rustyfuzz_predicate::resolve::CallOutputRecord> {
-    call_trace
-        .iter()
-        .filter(|call| {
-            call.tx_index == tx_index
-                && call.kind == crate::common::types::CallKind::Transaction
-                && call.phase == crate::common::types::CallPhase::End
-                && call.success
-        })
-        .map(|call| {
-            rustyfuzz_predicate::resolve::CallOutputRecord::new(
-                call.tx_index,
-                call.target.into_array(),
-                &call.input,
-                &call.output,
+    use crate::common::types::{CallKind, CallPhase};
+    let mut top_level = Vec::new();
+    let mut nested = Vec::new();
+    for call in call_trace {
+        if call.tx_index != tx_index
+            || call.phase != CallPhase::End
+            || !call.success
+            || !matches!(
+                call.kind,
+                CallKind::Transaction
+                    | CallKind::Call
+                    | CallKind::StaticCall
+                    | CallKind::DelegateCall
+                    | CallKind::CallCode
             )
-        })
-        .collect()
+        {
+            continue;
+        }
+        let record = rustyfuzz_predicate::resolve::CallOutputRecord::new(
+            call.tx_index,
+            call.target.into_array(),
+            &call.input,
+            &call.output,
+        );
+        if call.kind == CallKind::Transaction {
+            top_level.push(record);
+        } else {
+            nested.push(record);
+        }
+    }
+    // A top-level output is the transaction's own result, so it always wins over
+    // a nested call with the same selector. Among nested calls, the last observed
+    // (closest to the end of the transaction) is the most current value.
+    nested.reverse();
+    top_level.extend(nested);
+    top_level
 }
 
 /// One violation discovered mid-sequence.
@@ -166,9 +243,10 @@ impl SequenceViolation {
 pub struct IncrementalChecker {
     writes: Vec<WriteRecord>,
     reads: Vec<ReadRecord>,
-    /// Successful top-level call outputs, one per transaction at most. Accumulated like
-    /// the storage records so a predicate over a `return_value` binding resolves from
-    /// the same transaction it names.
+    /// Successful call outputs, at most the top-level one per transaction plus
+    /// successful nested calls. Accumulated like the storage records so a
+    /// predicate over a `return_value` binding resolves from the same transaction
+    /// it names.
     call_outputs: Vec<rustyfuzz_predicate::resolve::CallOutputRecord>,
     /// Violation found, if any. Once set, later transactions are not checked: the first
     /// violating transaction is the shortest counterexample, and re-reporting a
@@ -400,9 +478,12 @@ pub fn oracle_names(registry: &InvariantRegistry) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::types::{ChainState, ExecutionStatus, TxExecutionResult};
+    use crate::common::types::{
+        CallKind, CallObservation, CallPhase, ChainState, ExecutionStatus, TxExecutionResult,
+    };
     use revm::database::CacheDB;
-    use revm::primitives::{Address, B256, U256};
+    use revm::primitives::{Address, Bytes, B256, U256};
+    use revm::state::{AccountInfo, Bytecode};
 
     fn address(last: u8) -> Address {
         let mut bytes = [0u8; 20];
@@ -634,5 +715,160 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(errors.len(), 2, "both must be reported: {errors:?}");
+    }
+
+    fn observation(
+        kind: CallKind,
+        target: Address,
+        selector: [u8; 4],
+        output: u64,
+        success: bool,
+    ) -> CallObservation {
+        CallObservation {
+            tx_index: 0,
+            depth: usize::from(kind != CallKind::Transaction),
+            caller: address(0x11),
+            target,
+            value: U256::ZERO,
+            input: selector.to_vec(),
+            output: word(output).to_be_bytes::<32>().to_vec(),
+            gas_limit: 100_000,
+            gas_used: 1_000,
+            success,
+            kind,
+            phase: CallPhase::End,
+            created_address: None,
+            result: None,
+        }
+    }
+
+    #[test]
+    fn nested_successful_call_outputs_are_kept_and_top_level_comes_first() {
+        let token = address(0xbb);
+        let balance_of = [0x70, 0xa0, 0x82, 0x31];
+        let trace = vec![
+            observation(CallKind::StaticCall, token, balance_of, 10, true),
+            observation(CallKind::Call, token, balance_of, 20, true),
+            observation(CallKind::Call, token, balance_of, 99, false),
+            observation(CallKind::Transaction, address(0xaa), [0x01, 0x02, 0x03, 0x04], 1, true),
+            observation(CallKind::DelegateCall, token, balance_of, 30, true),
+        ];
+
+        let records = call_outputs_from(&trace, 0);
+        assert_eq!(records.len(), 4, "the failed nested call is dropped");
+        assert_eq!(records[0].address, address(0xaa).into_array());
+        assert_eq!(records[0].output, word(1).to_be_bytes::<32>().to_vec());
+        // Nested calls are newest-first so the last observed value wins.
+        assert_eq!(records[1].output, word(30).to_be_bytes::<32>().to_vec());
+        assert_eq!(records[2].output, word(20).to_be_bytes::<32>().to_vec());
+        assert_eq!(records[3].output, word(10).to_be_bytes::<32>().to_vec());
+        assert!(records[1..]
+            .iter()
+            .all(|record| record.selector[28..] == balance_of));
+    }
+
+    const HOLDING_MANIFEST: &str = r#"{
+        "target": "0x00000000000000000000000000000000000000aa",
+        "symbols": {
+            "holding": { "kind": "return_value", "slot": "0x70a08231",
+                         "call_target": "0x00000000000000000000000000000000000000bb",
+                         "offset_bits": 0, "width_bits": 256 }
+        }
+    }"#;
+
+    fn holding_registry() -> InvariantRegistry {
+        build_registry(&[(
+            "holdingIsFifty".to_string(),
+            "holding == 50".to_string(),
+            HOLDING_MANIFEST.to_string(),
+        )])
+        .expect("registry builds")
+    }
+
+    fn sequence_with_call_trace(trace: Vec<CallObservation>) -> SequenceExecutionResult {
+        let tx_result = TxExecutionResult {
+            tx_index: 0,
+            status: ExecutionStatus::Success,
+            gas_used: 21_000,
+            output: Vec::new(),
+            coverage_hash: 0,
+            coverage_edges: 0,
+            storage_reads: Vec::new(),
+            storage_writes: Vec::new(),
+            storage_diffs: Vec::new(),
+            call_trace: trace,
+            waypoints: Vec::new(),
+        };
+        SequenceExecutionResult {
+            tx_results: vec![tx_result],
+            total_gas_used: 21_000,
+            final_coverage_hash: 0,
+            storage_reads: Vec::new(),
+            storage_writes: Vec::new(),
+            storage_diffs: Vec::new(),
+            call_trace: Vec::new(),
+            oracle_observations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_return_value_predicate_resolves_from_a_nested_successful_call() {
+        let token = address(0xbb);
+        let balance_of = [0x70, 0xa0, 0x82, 0x31];
+        let matching = sequence_with_call_trace(vec![
+            observation(CallKind::Transaction, address(0xaa), [0x01, 0x02, 0x03, 0x04], 0, true),
+            observation(CallKind::StaticCall, token, balance_of, 50, true),
+        ]);
+        let violation = check_sequence(
+            &holding_registry(),
+            &matching,
+            &state(),
+            rustyfuzz_predicate::BlockContext::default(),
+            8,
+        );
+        assert!(violation.is_none(), "nested output 50 satisfies holding == 50");
+
+        let broken = sequence_with_call_trace(vec![
+            observation(CallKind::Transaction, address(0xaa), [0x01, 0x02, 0x03, 0x04], 0, true),
+            observation(CallKind::StaticCall, token, balance_of, 40, true),
+        ]);
+        let violation = check_sequence(
+            &holding_registry(),
+            &broken,
+            &state(),
+            rustyfuzz_predicate::BlockContext::default(),
+            8,
+        )
+        .expect("nested output 40 must violate holding == 50");
+        assert_eq!(violation.predicate, "holding == 50");
+    }
+
+    #[test]
+    fn view_re_read_with_an_address_argument_queries_the_given_account() {
+        let token = address(0xbb);
+        // Runtime code: return calldataload(4), i.e. the first address argument.
+        let code = Bytecode::new_raw(Bytes::from(vec![
+            0x60, 0x04, 0x35, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ]));
+        let mut db = CacheDB::new(rustyfuzz_evm::ForkDb::empty());
+        db.insert_account_info(token, AccountInfo::default().with_code(code));
+        let state = ChainState::Evm(db);
+        let mut reader = ChainStateReader::new(&state);
+        let arg = address(0xcc);
+
+        let word = reader
+            .read_return_with_arg(
+                token.into_array(),
+                [0x70, 0xa0, 0x82, 0x31],
+                0,
+                Some(arg.into_array()),
+            )
+            .expect("re-read succeeds");
+        assert_eq!(&word[12..], arg.as_slice());
+
+        let without_arg = reader
+            .read_return_with_arg(token.into_array(), [0x70, 0xa0, 0x82, 0x31], 0, None)
+            .expect("argument-free re-read still succeeds");
+        assert_eq!(without_arg, [0u8; 32]);
     }
 }

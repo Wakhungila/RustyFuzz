@@ -10,8 +10,16 @@ The `main` CI run at `5ea77f5` passed on 2026-12-06. Its autonomous fixture
 campaign reported matching findings for **5/5** curated offline vulnerable
 fixtures. Each run used a 6,000-execution / 30-second fuzz budget, plus
 symbolic-seeding time. The campaign is given fixture bytecode, ABI, applicable
-invariants, and an attacker harness; the gate counts target-matched finding
+invariants, and an attacker harness; the old gate counted target-matched finding
 records, not confirmed/minimized bounty reports or novel real-world bugs.
+
+**Update (2026-12-22):** the gate now requires `replay-judge` to confirm a
+predicate from the fixture's own invariant file on the campaign inputs. The
+judge-confirmed result is **5/5**. `known-read-only-reentrancy` is confirmed
+(`sum(vaultBalances) <= poolHolding`): the judge records nested successful
+call outputs and re-reads an unrecorded view symbol (`token.balanceOf(vault)`)
+from post-transaction state; auto-symseed also starts at the attacker entry
+contract when `--contract` differs from the fixture target. The CI ratchet is 5.
 
 A separate replay regression gate checks the five authored fixture sequences
 through typed predicates and offline PoC generation. It is a replay/proof-pipeline

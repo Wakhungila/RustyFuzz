@@ -53,11 +53,14 @@ def disasm_jumpdests(code):
 
 class Path:
     __slots__ = ("pc", "stack", "mem", "init", "wlog", "cons", "steps", "giveup_reason", "calls", "rd", "nfresh",
-                 "other", "ret", "pend")
+                 "other", "ret", "pend", "shas")
 
     def __init__(self, store):
         self.pc, self.stack, self.mem, self.cons, self.steps = 0, [], {}, [], 0
         self.init, self.wlog, self.calls, self.rd, self.nfresh = dict(store), [], [], [], 0
+        # Symbolic SHA3 preimages seen on this path: [(byte_len, z3 8*nv-bit expr)]. Used to assert
+        # keccak injectivity between them (see the SHA3 case in step_until_fork).
+        self.shas = []
         self.other, self.ret = {}, []  # other: {addr: (init_dict, wlog_list)} for dispatched callees
         # pend: {addr -> wlog_list} — final storage writes for a LIVE ANCESTOR account (one whose own
         # dispatch frame is still open further up the call stack, reached via self-reentrancy; see
@@ -74,6 +77,7 @@ class Path:
         p.other = {a: (d, list(w)) for a, (d, w) in self.other.items()}
         p.ret = list(self.ret)
         p.pend = {a: list(w) for a, w in self.pend.items()}
+        p.shas = list(self.shas)
         return p
 
     @property
@@ -140,7 +144,7 @@ class Exec:
         self.ancestors = ancestors or {}
         self.ancestor_code = ancestor_code or {}
 
-    def dispatch_call(self, p, addr_c, data, osv, static, call_value=0):
+    def dispatch_call(self, p, addr_c, data, osv, static, call_value=0, delegate=False, preserve_caller=False):
         """Actually executes a known callee's bytecode for a CALL/STATICCALL whose target and 4-byte
         selector are concrete (argument bytes past the selector may still be symbolic). One real
         dispatch can itself branch (the callee has its own JUMPIs), so this returns a list of outcome
@@ -149,6 +153,11 @@ class Exec:
         gave up) tells the caller to fall back to havocing the whole call, so a callee this can't
         fully handle never kills the parent path outright.
 
+        DELEGATECALL/CALLCODE (`delegate=True`): the callee's code runs against the CALLER's own
+        storage thread (p.init/p.wlog), keeps msg.sender for DELEGATECALL (preserve_caller) or the
+        caller contract for CALLCODE, and keeps the caller's self address for storage/identity. This
+        is what lets a proxy fallback actually execute the implementation's code on proxy storage.
+
         Self-reentrancy: when `addr_c` matches a LIVE ancestor (self.ancestors), the callee isn't a
         fresh/3rd-party account — it's that same still-open frame being re-entered. The nested
         execution starts from that ancestor's own current (possibly mid-function, "stale") storage
@@ -156,8 +165,13 @@ class Exec:
         (see step_until_fork's CALL case) to land on that ancestor's own continuing Path once
         execution unwinds back to it, instead of the normal `other`/`other_extra` bookkeeping used
         for ordinary 3rd-party callees."""
-        self_reentrant = addr_c in self.ancestors
-        if self_reentrant:
+        self_reentrant = (not delegate) and addr_c in self.ancestors
+        if delegate:
+            callee_code = self.code_map.get(addr_c)
+            if callee_code is None:
+                return []
+            init0, wlog0 = p.init, list(p.wlog)
+        elif self_reentrant:
             anc = self.ancestors[addr_c]
             callee_code = self.ancestor_code[addr_c]
             init0, wlog0 = anc.init, list(anc.wlog)
@@ -167,22 +181,29 @@ class Exec:
         child = Path({})
         child.init, child.wlog = init0, list(wlog0)
         child.cons, child.nfresh = list(p.cons), p.nfresh
+        child.shas = list(p.shas)
         # The callee may itself dispatch further (A calls B calls C): without this, the callee's own
         # Path would start with an EMPTY `other`, forgetting every account this whole call chain has
         # already touched (including, on a reentrant callback, THIS SAME path's other in-flight
         # state) — so a 2+-hop chain would silently fall back to each account's pristine initial
         # storage instead of its real current state.
-        child.other = {a: (d, list(w)) for a, (d, w) in p.other.items() if a != addr_c}
+        child.other = {a: (d, list(w)) for a, (d, w) in p.other.items() if delegate or a != addr_c}
         child_ancestors = dict(self.ancestors)
         child_ancestor_code = dict(self.ancestor_code)
-        if self.self_addr is not None:
+        if self.self_addr is not None and not delegate:
             # This frame itself becomes an ancestor for the callee (and anything IT calls), so a
             # callback that lands back on THIS address — at any further depth — is recognized too.
             child_ancestors[self.self_addr] = p
             child_ancestor_code[self.self_addr] = self.code
-        callee_exec = Exec(callee_code, [], b"", caller=(self.self_addr if self.self_addr is not None else self.caller),
+        if delegate:
+            callee_caller = self.caller if preserve_caller else (self.self_addr if self.self_addr is not None else self.caller)
+            callee_self = self.self_addr
+        else:
+            callee_caller = self.self_addr if self.self_addr is not None else self.caller
+            callee_self = addr_c
+        callee_exec = Exec(callee_code, [], b"", caller=callee_caller,
                             timeout_ms=self.timeout, max_steps=self.max_steps, calldata_bytes=data,
-                            code_map=self.code_map, callee_storage=self.callee_storage, self_addr=addr_c,
+                            code_map=self.code_map, callee_storage=self.callee_storage, self_addr=callee_self,
                             call_depth=self.call_depth + 1, call_depth_cap=self.call_depth_cap,
                             ancestors=child_ancestors, ancestor_code=child_ancestor_code,
                             call_value=call_value)
@@ -196,13 +217,15 @@ class Exec:
             # undoes everything this call did, nested dispatches included, so those cases contribute
             # none; a successful return/stop keeps them (minus addr_c itself, already in other_entry).
             no_extra = {}
-            extra = {a: v for a, v in sub_p.other.items() if a != addr_c}
+            extra = {a: v for a, v in sub_p.other.items() if delegate or a != addr_c}
             # pending: writes destined for a live ancestor OTHER than addr_c itself (reached by some
             # deeper self-reentrant hop inside this callee), still waiting to reach their own frame —
             # carried forward regardless of how addr_c's own call resolves, UNLESS this whole call
             # reverted (reverts undo everything, pending writes included, same as other_extra).
             def other_entry_and_pending(ok_outcome):
-                if self_reentrant:
+                if delegate:
+                    oe = (init0, wlog0)
+                elif self_reentrant:
                     oe = (init0, wlog0)  # unused when self_reentrant; pending carries the real result
                 else:
                     oe = (sub_p.init, sub_p.wlog) if ok_outcome else (init0, wlog0)
@@ -212,19 +235,20 @@ class Exec:
                 if self_reentrant:
                     pend[addr_c] = sub_p.wlog
                 return oe, pend
+            delegate_wlog = (list(sub_p.wlog) if res in ("return", "stop") else list(wlog0)) if delegate else None
             if static and wrote:
                 oe, pend = other_entry_and_pending(False)
-                outcomes.append(dict(ok=BV(0), ret=[], cons=sub_p.cons, other_entry=oe, other_extra=no_extra, pending=pend))
+                outcomes.append(dict(ok=BV(0), ret=[], cons=sub_p.cons, other_entry=oe, other_extra=no_extra, pending=pend, delegate_wlog=(list(wlog0) if delegate else None)))
             elif res == "return":
                 oe, pend = other_entry_and_pending(True)
-                outcomes.append(dict(ok=BV(1), ret=sub_p.ret, cons=sub_p.cons, other_entry=oe, other_extra=extra, pending=pend))
+                outcomes.append(dict(ok=BV(1), ret=sub_p.ret, cons=sub_p.cons, other_entry=oe, other_extra=extra, pending=pend, delegate_wlog=delegate_wlog))
             elif res == "revert":
                 oe, pend = other_entry_and_pending(False)
-                outcomes.append(dict(ok=BV(0), ret=[], cons=sub_p.cons, other_entry=oe, other_extra=no_extra, pending=pend))
+                outcomes.append(dict(ok=BV(0), ret=[], cons=sub_p.cons, other_entry=oe, other_extra=no_extra, pending=pend, delegate_wlog=delegate_wlog))
             elif res == "stop":
                 # A bare STOP returns no data but is still success, same as a real EVM call.
                 oe, pend = other_entry_and_pending(True)
-                outcomes.append(dict(ok=BV(1), ret=[], cons=sub_p.cons, other_entry=oe, other_extra=extra, pending=pend))
+                outcomes.append(dict(ok=BV(1), ret=[], cons=sub_p.cons, other_entry=oe, other_extra=extra, pending=pend, delegate_wlog=delegate_wlog))
             # "giveup"/"invalid": dropped. If every outcome is dropped, the caller falls back to havoc.
         return outcomes
 
@@ -274,6 +298,7 @@ class Exec:
         p0 = Path(store)
         if base is not None:
             p0.init, p0.wlog, p0.cons, p0.calls, p0.nfresh = base.init, list(base.wlog), list(base.cons), list(base.calls), base.nfresh
+            p0.shas = list(base.shas)
             # Carry dispatched-callee state across transactions too, the same as the target's own
             # storage: a callee's balance/allowance set in tx1 must still hold in tx3's dispatch.
             p0.other = {a: (d, list(w)) for a, (d, w) in base.other.items()}
@@ -350,9 +375,20 @@ class Exec:
                     # slots (what mapping lookups need); collisions with concrete hashes are ignored.
                     f = z3.Function(f"keccak{nv}", z3.BitVecSort(8 * nv), z3.BitVecSort(256))
                     x = es[0] if nv == 1 else z3.Concat(*es)
+                    # Injectivity between this preimage and every earlier symbolic preimage of the
+                    # same length on this path: equal hashes iff equal preimages. Without this an
+                    # uninterpreted keccak is free to make two DIFFERENT symbolic mapping keys
+                    # collide, so e.g. an `allowance[owner][spender]` write is read back through an
+                    # unrelated `allowance[otherOwner][attacker]` read and the solver reports a
+                    # path the real EVM cannot take (seen on the safe erc20-owner-mint control:
+                    # transferFrom aliasing an approve on an unrelated allowance slot).
+                    for pnv, y in p.shas:
+                        if pnv == nv:
+                            p.cons.append((f(x) == f(y)) == (x == y))
                     # Axioms: for every known real preimage, UF(x)==hash  <=>  x==preimage.
                     for h, pre in list(KNOWN_HASHES.get(nv, {}).items())[:64]:
                         p.cons.append((x == z3.BitVecVal(int.from_bytes(pre, "big"), 8 * nv)) == (f(x) == BV(h)))
+                    p.shas.append((nv, x))
                     # Floor axiom: a real keccak256 output is, for cryptographic purposes, never a
                     # "small" number — in particular never one of Solidity's own sequentially
                     # assigned plain storage slots (0, 1, 2, ...). Without this, `read_storage`'s
@@ -407,22 +443,39 @@ class Exec:
                 iov, isv, oov, osv = need(io, "call in"), need(isz, "call insize"), need(oo, "call out"), need(osz, "call outsize")
                 data = [p.mem.get(iov + j, z3.BitVecVal(0, 8)) for j in range(isv)]
                 addr_c = conc(to)
-                # Real dispatch only for CALL/STATICCALL (DELEGATECALL/CALLCODE keep storage in the
-                # caller's own account, a different model this doesn't attempt), a concrete target
-                # with known bytecode, a concrete 4-byte selector (so which function runs is fixed,
-                # even if its argument bytes are symbolic), and under the recursion-depth cap.
+                # Real dispatch for CALL/STATICCALL, and for DELEGATECALL/CALLCODE against the
+                # caller's own storage thread (proxy fallback -> implementation code). Needs a
+                # concrete target with known bytecode, a concrete 4-byte selector (so which function
+                # runs is fixed, even if its argument bytes are symbolic), and depth under the cap.
                 outcomes = None
-                dispatchable = addr_c is not None and (addr_c in self.code_map or addr_c in self.ancestors)
-                if op in (0xF1, 0xFA) and dispatchable and self.call_depth < self.call_depth_cap:
+                vc = conc(val)
+                delegate = op in (0xF2, 0xF4)
+                if delegate:
+                    dispatchable = addr_c is not None and addr_c in self.code_map
+                else:
+                    dispatchable = addr_c is not None and (addr_c in self.code_map or addr_c in self.ancestors)
+                if dispatchable and self.call_depth < self.call_depth_cap:
                     if len(data) >= 4 and all(conc(b) is not None for b in data[:4]):
-                        vc = conc(val)
-                        outcomes = self.dispatch_call(p, addr_c, data, osv, static=(op == 0xFA),
-                                                       call_value=(vc if vc is not None else 0)) or None
+                        if op == 0xF4:
+                            outcomes = self.dispatch_call(p, addr_c, data, osv, static=False,
+                                                           call_value=self.call_value, delegate=True,
+                                                           preserve_caller=True) or None
+                        elif op == 0xF2:
+                            outcomes = self.dispatch_call(p, addr_c, data, osv, static=False,
+                                                           call_value=(vc if vc is not None else 0),
+                                                           delegate=True, preserve_caller=False) or None
+                        else:
+                            outcomes = self.dispatch_call(p, addr_c, data, osv, static=(op == 0xFA),
+                                                           call_value=(vc if vc is not None else 0)) or None
                 if outcomes:
                     base_snap = p.fork()  # state right after popping this call's own args
                     for i, outcome in enumerate(outcomes):
                         tgt = p if i == 0 else base_snap.fork()
-                        if addr_c not in self.ancestors:
+                        if delegate:
+                            # Storage belongs to the caller's account; the callee's writes land
+                            # directly on this frame's own thread, not on the target's storage.
+                            tgt.wlog = list(outcome["delegate_wlog"])
+                        elif addr_c not in self.ancestors:
                             # Ordinary 3rd-party callee: its post-call storage thread is tracked in
                             # `other`, same as always.
                             tgt.other[addr_c] = outcome["other_entry"]
@@ -451,8 +504,8 @@ class Exec:
                 p.calls.append(dict(kind=op, to=z3.simplify(to), value=z3.simplify(val), data=data, ok=ok))
                 # Havoc the callee: success is a free bit, returned bytes are free (the callee's
                 # own state effects, e.g. re-entry, are NOT modeled). The fallback for anything
-                # dispatch doesn't cover: DELEGATECALL/CALLCODE, an unknown or symbolic target, a
-                # symbolic selector, the depth cap, or a callee whose every path gave up.
+                # dispatch doesn't cover: an unknown or symbolic target, a symbolic selector,
+                # the depth cap, or a callee whose every path gave up.
                 p.rd = [z3.BitVec(f"rd{n}_{j}", 8) for j in range(osv)]
                 for j in range(osv): p.mem[oov + j] = p.rd[j]
                 st.append(ok)
@@ -497,6 +550,22 @@ class Exec:
             elif op == 0x5F: st.append(BV(0))
             elif 0xA0 <= op <= 0xA4:
                 for _ in range(2 + op - 0xA0): st.pop()
+            elif op in (0xF0, 0xF5):
+                # CREATE / CREATE2: consume the init-code arguments and return a fresh, non-zero
+                # 160-bit address. Constructor execution and deployed code are not modeled (a
+                # later call to this address is havoced like any other unknown callee), but the
+                # factory function no longer gives up, so callers can explore past deployments.
+                if op == 0xF0:
+                    v, o, n = st.pop(), st.pop(), st.pop()
+                else:
+                    v, o, n, _salt = st.pop(), st.pop(), st.pop(), st.pop()
+                ov, nv = need(o, "create off"), need(n, "create size")
+                init = [p.mem.get(ov + j, z3.BitVecVal(0, 8)) for j in range(nv)]
+                p.nfresh += 1
+                addr = z3.BitVec(f"created{p.nfresh}", 256)
+                p.cons.append(z3.And(z3.Extract(255, 160, addr) == 0, addr != 0))
+                p.calls.append(dict(kind=op, to=addr, value=z3.simplify(v), data=init, ok=BV(1), dispatched=False))
+                st.append(addr)
             elif op == 0xF3:
                 o, sz = st.pop(), st.pop()
                 ov, szv = need(o, "return off"), need(sz, "return size")

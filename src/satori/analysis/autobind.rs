@@ -60,6 +60,7 @@ pub fn derive_invariant_file(
                         key_type: Some("address".to_string()),
                         call_target: None,
                         word_index: None,
+                        call_arg: None,
                     },
                 );
                 storage_mappings.insert(name, (entry.label.clone(), value_width, unsigned));
@@ -87,6 +88,7 @@ pub fn derive_invariant_file(
                     key_type: None,
                     call_target: None,
                     word_index: None,
+                    call_arg: None,
                 },
             );
             if unsigned {
@@ -110,6 +112,7 @@ pub fn derive_invariant_file(
                 key_type: None,
                 call_target: None,
                 word_index: Some(0),
+                call_arg: None,
             },
         );
         abi_returns.insert(function_name, (symbol, width));

@@ -789,24 +789,30 @@ fn basic_blocks(instructions: &[Instruction]) -> Vec<BasicBlock> {
             }
         }
     }
-    let starts_vec = starts.into_iter().collect::<Vec<_>>();
-    let mut blocks = Vec::new();
-    for (idx, start) in starts_vec.iter().enumerate() {
-        let end = starts_vec.get(idx + 1).copied().unwrap_or(usize::MAX);
-        let block_instructions = instructions
-            .iter()
-            .filter(|instruction| instruction.pc >= *start && instruction.pc < end)
-            .cloned()
-            .collect::<Vec<_>>();
-        if block_instructions.is_empty() {
-            continue;
+    // Group instructions into blocks in one pass. The previous implementation
+    // filtered the whole instruction list for every block start, which is
+    // O(blocks * instructions) and takes minutes on a 180KB harness artifact
+    // with thousands of JUMPDESTs.
+    let mut blocks: Vec<BasicBlock> = Vec::new();
+    let mut current: Option<BasicBlock> = None;
+    for instruction in instructions {
+        if starts.contains(&instruction.pc) {
+            if let Some(mut block) = current.take() {
+                block.successors = block_successors(&block.instructions, Some(instruction.pc));
+                blocks.push(block);
+            }
+            current = Some(BasicBlock {
+                start_pc: instruction.pc,
+                successors: Vec::new(),
+                instructions: vec![instruction.clone()],
+            });
+        } else if let Some(block) = current.as_mut() {
+            block.instructions.push(instruction.clone());
         }
-        let successors = block_successors(&block_instructions, starts_vec.get(idx + 1).copied());
-        blocks.push(BasicBlock {
-            start_pc: *start,
-            successors,
-            instructions: block_instructions,
-        });
+    }
+    if let Some(mut block) = current.take() {
+        block.successors = block_successors(&block.instructions, None);
+        blocks.push(block);
     }
     blocks
 }

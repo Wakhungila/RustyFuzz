@@ -1,0 +1,8 @@
+{
+  "name": "nado-harness",
+  "private": true,
+  "dependencies": {
+    "@openzeppelin/contracts": "4.8.0",
+    "@openzeppelin/contracts-upgradeable": "4.8.0"
+  }
+}

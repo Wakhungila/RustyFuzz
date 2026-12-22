@@ -20,10 +20,17 @@ this repository as of this update. Older rows in this file (the 12.7/21 result,
 oracle-only counts, a ~6x gap) are history, not the current result.
 
 The 2026-12-06 CI run (`5ea77f5`) passed and its autonomous campaign gate reported
-target-matched finding records for 5/5 curated offline fixtures. That gate uses
-fixture bytecode, supplied ABIs and applicable invariants, an attacker harness,
-and symbolic seeding; it does not require confirmation-tier proofs, minimization,
-or Foundry PoCs. It is not a substitute for a real-target result.
+target-matched finding records for 5/5 curated offline fixtures. That count was
+oracle-only. On 2026-12-22 the gate was changed to require `replay-judge` to
+confirm a predicate from the fixture's own invariant file on the campaign inputs.
+The judge-confirmed result is now **5/5**: `known-read-only-reentrancy` is
+confirmed after the judge gained nested-call output resolution and live view
+re-read (`token.balanceOf(vault)`), and auto-symseed starts at the attacker
+`--entry` when it differs from the fixture target. The CI ratchet is 5. The gate
+uses fixture bytecode, supplied ABIs and applicable
+invariants, an attacker harness, and symbolic seeding; it does not require
+confirmation-tier proofs, minimization, or Foundry PoCs. It is not a substitute
+for a real-target result.
 
 **Setup.** Daedaluzz mazes 0-4 (210 assertion bugs total), each rewritten by
 `scripts/bench/instrument_maze.py` so `emit AssertionFailed("N"); assert(false);` becomes a
@@ -45,8 +52,9 @@ Every bug RustyFuzz found was also found by ItyFuzz. ItyFuzz executes roughly 13
 mazes; RustyFuzz 20-100/s (the invariant check per transaction adds cost).
 
 ## Reading the result
-- RustyFuzz is far behind on deep-state exploration. The autonomous gate's 5/5 comes from shallow,
-  single-property fixtures; mazes need long, precise argument sequences at 10^5+ executions.
+- RustyFuzz is far behind on deep-state exploration. The autonomous gate's fixtures are shallow,
+  single-property cases (5/5 judge-confirmed); mazes need long, precise argument sequences at 10^5+
+  executions.
 - Throughput is the dominant factor (see the profiling notes in the commit history); a second factor
   is that RustyFuzz replays full sequences while ItyFuzz keeps a state-snapshot corpus.
 
@@ -146,9 +154,10 @@ With `--compact-fork-state`, compacting a non-root snapshot absorbed its warm st
 root (state leak; oracle then "found" them on reverting txs). Fix: `ForkDb::detached_clone()` before
 compaction of non-root snapshots, plus `findings_reproduce` in artifact persistence: every finding
 (pack and predicate) must re-establish on a stateful replay from pristine state or no artifact is written.
-Autonomous fixture gate after the fix: 5/5 target-matched finding records.
-Artifact persistence requires a finding to survive stateful replay, but this
-gate does not require the confirmation tier, minimization, or PoC criteria.
+Autonomous fixture gate after the fix: 5/5 target-matched finding records
+(now also 5/5 judge-confirmed — see the 2026-12-22 status update). Artifact persistence requires a finding to survive
+stateful replay, but this gate does not require the confirmation tier,
+minimization, or PoC criteria.
 
 ### Judge-verified A/B (mazes 0-4, 45 s, seeds 1-2, single-process; confirmed bugs, all stored inputs)
 | config | seed 1 | seed 2 | mean | union |
@@ -170,7 +179,8 @@ Confirmed bugs per seed: 13 / 10 / 15 (mean 12.7), union across seeds 21. Counti
 buys more bugs, so the search is not saturated; the shallow bugs (5, 16, 17, 10, 8) are found by every seed.
 Oracle fixes: Reentrancy requires the target to have called out (harness dispatch/self-recursion no longer
 qualifies); GenericAccounting is informational. Maze artifacts dropped from ~47 to 2 per run; autonomous
-gate 5/5, replay gate 5/5 with 0 false positives on 10 negative controls.
+gate 5/5 judge-confirmed after the 2026-12-22 judge fix, replay gate 5/5 with
+0 false positives on 10 negative controls.
 
 ## In-fuzzer symbolic seeding stage (2026-12-21)
 
@@ -375,13 +385,26 @@ Validated with `scripts/bench/symexec/validate_templates.py --solcjs-dir <dir wi
 | known-erc20-bad-mint-inflation | access_control, erc20_accounting | 1 | 1 (`sum(attackerBalanceof) == 0`) |
 | known-uninitialized-proxy-takeover | proxy_upgradeability | 1 | 1 (`owner == 0xbbbb... && implSlot != 0`) |
 | known-flashloan-price-manipulation | reserve_product | 1 | 1 (`reserve0 * reserve1 >= 1000000000000`) |
-| negative control: erc20-owner-mint | access_control, erc20_accounting | 2 | 0 |
+| negative control: erc20-owner-mint | access_control, erc20_accounting | 0 | 0 |
 | negative control: amm-balanced-swap | reserve_product | 0 | 0 |
 
 Result: 3/3 matched positive fixtures have the template predicate confirmed by replay-judge, and both
-safe negative controls have zero confirmed predicates. Caveat: on the safe `erc20-owner-mint` control the
-symbolic stage did emit 2 candidate seeds; replay-judge rejected both (0 confirmed), so the judge verdict
-layer filters them, the symbolic model does not. `known-bridge-nonce-replay` and
+safe negative controls have zero candidate seeds and zero confirmed predicates.
+
+Earlier on 2026-12-21 the safe `erc20-owner-mint` control emitted 2 candidate seeds that replay-judge
+rejected. Cause: the symbolic keccak was an uninterpreted function, so the solver could make two
+different symbolic mapping keys hash to the same storage slot. `approve` wrote
+`allowance[attacker][spender]`, and a later `transferFrom` read `allowance[from][attacker]`; the solver
+aliased the two slots by picking a colliding preimage, which the real EVM cannot do, so concrete replay
+reverted. Fix in `scripts/bench/symexec/symexec.py`: each path records its symbolic SHA3 preimages
+(`Path.shas`) and asserts pairwise injectivity between same-length preimages
+(`(keccak(x) == keccak(y)) == (x == y)`). After the fix the safe control emits 0 seeds at depth 3
+(441 paths explored; before the fix it emitted 2 seeds at depth 2). The 3 positive fixtures still emit
+1 seed each and confirm the same predicate; `amm-balanced-swap` still emits 0. The Daedaluzz subset
+gate was re-run after this fix and passed (union 6, 0 oracle false positives).
+`validate_templates.py` now allows `max(budget + 120, 300)` seconds for symseed, because the positive
+fixture's depth-3 search can run past its 30 s budget check (the budget is checked between layers).
+`known-bridge-nonce-replay` and
 `known-read-only-reentrancy` do not match any of the four templates and still use hand-written files;
 Daedaluzz mazes use the instrumented `sum(bN) <= 0` flag invariants, not these templates. The Daedaluzz
 subset gate (`validate_daedaluzz_subset.py`, mazes 0 and 3, seeds 1-2, 60 s) passed after the symexec
@@ -502,9 +525,12 @@ BFS needs minutes on the Vault test and explodes into thousands of balance state
 `benchmarks/symexec/vault/` is a small Vault (ERC-20 `transferFrom` call, `mapping(address=>uint)`, a bug that needs a
 specific deposit-then-withdraw and one that needs a symbolic mapping key equal to the caller): symseed finds both,
 replay-judge confirms both on the real EVM, a seeded fuzz run reports both, an unseeded run of the same budget only b1.
-**Still not covered:** dynamic-type params (bytes/arrays/strings), CREATE/CREATE2, delegatecall semantics, callee
-re-entry, ETH balances/value, block-dependent branches beyond constants, symbolic memory offsets, loops past the step
-cap; invariant watch is limited to mapping-kind symbols. Not yet run on any real deployed protocol.
+**Still not covered:** dynamic-type params (bytes/arrays/strings), CREATE/CREATE2 constructor effects and deployed
+code (a fresh constrained address is returned), callee re-entry, ETH balance transfers (value is recorded), block-
+dependent branches beyond constants, symbolic memory offsets, loops past the step cap; invariant watch is limited to
+mapping-kind symbols. DELEGATECALL/CALLCODE now dispatch the implementation against caller storage: a proxy fallback
+executes the implementation's SSTORE/RETURN on proxy storage instead of havocing the call. Not yet run on any real
+deployed protocol.
 
 ## Real-protocol test: `benchmarks/historical/known_vulnerable/` (judge-confirmed, generalized judge)
 `replay-judge` gained a second, independent check alongside the Daedaluzz bug-id slot reader: it now also
@@ -517,7 +543,7 @@ This is what let `symseed.py` be checked against **real vulnerability classes**,
 the repo's own `benchmarks/historical/known_vulnerable/` fixtures (five small, realistic, known-vulnerable
 contracts, each with real ABI/bytecode/invariants, already used by other validation scripts).
 
-### Dynamic ABI types + real external-call dispatch (4/5 fixtures now judge-confirmed)
+### Dynamic ABI types + real external-call dispatch (5/5 fixtures now judge-confirmed)
 
 Two follow-on capabilities closed most of the remaining gap:
 
@@ -617,12 +643,27 @@ python3 scripts/bench/symexec/symseed.py \
 finds `bug_vaultRemainsSolvent.json` at depth 2 (deposit 2, withdraw 0). On real replay the
 exploit executes: after the second transaction the vault has credited `vaultBalances[attacker] = 4`
 while the hook token holds `2` for the vault (trace via `JUDGE_TRACE=1`), and symseed's model gives
-the same numbers (`4 > 2`). `replay-judge` still prints `judge_invariants confirmed=0`: its
-`return_value` binding resolves only a transaction's single top-level call output
-(`call_outputs_from` in `src/engine/invariant_runtime.rs` filters `CallKind::Transaction`), while
-`poolHolding` here is the return value of a nested `STATICCALL` to `token.balanceOf(vault)`. So the
-remaining gap for this fixture is predicate observation of nested calls in the replay/predicate
-layer, not symbolic search. Until that is fixed the fixture stays unconfirmed by the judge.
+the same numbers (`4 > 2`). `replay-judge` now prints `judge_invariants confirmed=1` with
+`sum(vaultBalances) <= poolHolding`: `call_outputs_from` records nested successful calls (not only
+`CallKind::Transaction`), and when no recorded output matches `token.balanceOf(vault)`, the judge
+re-reads that view symbol on post-transaction state with its single address argument. The symbolic
+search and the predicate observation now agree on this fixture.
+
+### Update 2026-12-22: `known-read-only-reentrancy` is judge-confirmed
+
+The first judge-confirmed gate run gave 4/5: the attacker-harness campaign produced
+`Reentrancy` records, but `replay-judge` confirmed 0 predicates because
+`vaultRemainsSolvent` reads `poolHolding = token.balanceOf(vault)`, a return value from a
+nested call the transaction sequence never made. The fix has three parts: (1) the judge
+records successful nested CALL/STATICCALL/DELEGATECALL/CALLCODE outputs, not only
+top-level outputs; (2) when no recorded output matches a `return_value` symbol, it
+re-executes the view call on post-transaction state with an optional single address
+argument (defaulting to the manifest target, `vault`, here); (3) the gate passes the
+fixture invariant and `auto-symseed` starts symbolic execution at the attacker `--entry`
+when it differs from the fixture target. Re-running the gate gives **5/5** judge-confirmed;
+`known-read-only-reentrancy` has `judge_predicates=['sum(vaultBalances) <= poolHolding']`
+over 49 replayed campaign inputs. This is still a curated offline fixture, not a live
+protocol result.
 
 **Scope for "real contract" claims:** these are small single-contract (now: mostly-single-contract, with real
 callees) fixtures built for this benchmark, not mainnet protocols (`benchmarks/historical/fixtures/` has real

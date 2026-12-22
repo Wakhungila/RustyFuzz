@@ -310,6 +310,7 @@ impl FoundryInvariantSet {
                 U256::ZERO,
                 self.test_contract,
                 false,
+                None,
             )?;
             if !run.unsupported.is_empty() {
                 // A cheatcode this runner does not implement changes what the
@@ -462,6 +463,11 @@ pub fn bootstrap(project_root: &Path, test_name: Option<&str>) -> anyhow::Result
     // Foundry's defaults: block.number 1, block.timestamp 1.
     let mut block_env = crate::evm::fork::create_offline_fallback_block_env(1);
     block_env.timestamp = U256::from(1u64);
+    // Deploying large harness test contracts (and the handler contracts their
+    // setUp creates) costs 200 gas per byte of deposited code; the normal
+    // 10M transaction cap is too small for a >150KB artifact.
+    block_env.gas_limit = 120_000_000;
+    const BOOTSTRAP_GAS_LIMIT: u64 = 100_000_000;
 
     let expected = DEFAULT_SENDER.create(0);
     let deploy = execute_with_cheatcodes(
@@ -473,6 +479,7 @@ pub fn bootstrap(project_root: &Path, test_name: Option<&str>) -> anyhow::Result
         U256::ZERO,
         expected,
         true,
+        Some(BOOTSTRAP_GAS_LIMIT),
     )
     .with_context(|| format!("deploying {}", test.name))?;
     let test_address = match &deploy.result {
@@ -502,6 +509,7 @@ pub fn bootstrap(project_root: &Path, test_name: Option<&str>) -> anyhow::Result
             U256::ZERO,
             test_address,
             true,
+            Some(BOOTSTRAP_GAS_LIMIT),
         )
         .with_context(|| format!("running {}.setUp()", test.name))?;
         match &run.result {
@@ -856,6 +864,7 @@ mod tests {
                 U256::ZERO,
                 boot.test_contract,
                 true,
+                None,
             )
             .unwrap();
             if boot

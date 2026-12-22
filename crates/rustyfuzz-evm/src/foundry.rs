@@ -10,13 +10,14 @@
 //! than returning success, because silently skipping `vm.etch` or
 //! `vm.expectRevert` would produce a state that looks valid and is not.
 //!
-//! Supported: `deal`, `etch`, `store`, `load`, `addr`, `label`, `assume`,
-//! `prank`/`startPrank`/`stopPrank`, `warp`, `roll`, `startBroadcast` family
-//! (no-op), and the `assert*` family over 256-bit words.
+//! Supported: `deal`, `etch`, `store`, `load`, `addr`, `sign`, `label`,
+//! `assume`, `prank`/`startPrank`/`stopPrank`, `warp`, `roll`,
+//! `startBroadcast` family (no-op), and the `assert*` family over 256-bit
+//! words.
 //!
 //! Known limits, deliberately not papered over:
-//! - `warp`/`roll` take effect for the *next* transaction (the block
-//!   environment is fixed for the duration of one), not mid-transaction.
+//! - `warp`/`roll` update the block environment mid-transaction, matching Foundry,
+//!   and the override is also carried into the next transaction.
 //! - `record`/`accesses` (used by `stdstore` and the token form of
 //!   `deal(token, to, amount)`), `expectRevert`, `expectEmit`, `mockCall`,
 //!   forking cheatcodes and file/JSON/env cheatcodes are unsupported.
@@ -51,6 +52,7 @@ enum Cheat {
     Store,
     Load,
     Addr,
+    Sign,
     Warp,
     Roll,
     Prank,
@@ -90,6 +92,7 @@ fn cheat_table() -> HashMap<[u8; 4], CheatSpec> {
     add("store(address,bytes32,bytes32)", Store, false);
     add("load(address,bytes32)", Load, false);
     add("addr(uint256)", Addr, false);
+    add("sign(uint256,bytes32)", Sign, false);
     add("warp(uint256)", Warp, false);
     add("roll(uint256)", Roll, false);
     add("prank(address)", Prank, false);
@@ -153,9 +156,13 @@ impl BlockOverride {
 /// Intercepts calls to [`HEVM_ADDRESS`].
 pub struct CheatcodeInspector {
     table: HashMap<[u8; 4], CheatSpec>,
-    /// Address of the test contract; `prank` rewrites calls made *by it*.
+    /// Address of the test contract; kept for manifest/report context.
     test_contract: Address,
     prank: Option<Address>,
+    /// Contract that called `vm.prank`/`vm.startPrank`. Foundry applies the prank
+    /// to the next call made by that same contract, so a handler deployed by the
+    /// test works the same as the test contract itself.
+    prank_origin: Address,
     persistent_prank: bool,
     block_override: BlockOverride,
     /// Calls that reached the cheatcode address but were not handled.
@@ -168,6 +175,7 @@ impl CheatcodeInspector {
             table: cheat_table(),
             test_contract,
             prank: None,
+            prank_origin: test_contract,
             persistent_prank: false,
             block_override: BlockOverride::default(),
             unsupported: Vec::new(),
@@ -252,14 +260,17 @@ fn address_of_private_key(key: [u8; 32]) -> Option<Address> {
     Some(Address::from_slice(&hash[12..]))
 }
 
-impl<CTX: ContextTr> Inspector<CTX> for CheatcodeInspector {
+impl<CTX: ContextTr<Block = revm::context::BlockEnv> + revm::context::ContextSetters>
+    Inspector<CTX> for CheatcodeInspector
+{
     fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
         if inputs.target_address != HEVM_ADDRESS {
             if let Some(pranked) = self.prank {
-                if inputs.caller == self.test_contract {
+                if inputs.caller == self.prank_origin {
                     inputs.caller = pranked;
                     if !self.persistent_prank {
                         self.prank = None;
+                        self.prank_origin = self.test_contract;
                     }
                 }
             }
@@ -329,14 +340,25 @@ impl<CTX: ContextTr> Inspector<CTX> for CheatcodeInspector {
             },
             Cheat::Warp => match word(data, 0) {
                 Some(w) => {
-                    self.block_override.timestamp = Some(U256::from_be_bytes(w));
+                    let timestamp = U256::from_be_bytes(w);
+                    self.block_override.timestamp = Some(timestamp);
+                    // Foundry applies warp/roll to the rest of the SAME transaction,
+                    // not only the next one (a harness helper often warps and then
+                    // calls a contract that checks block.timestamp).
+                    let mut block = context.block().clone();
+                    block.timestamp = timestamp;
+                    context.set_block(block);
                     ok(Bytes::new())
                 }
                 None => bad_args(),
             },
             Cheat::Roll => match word(data, 0) {
                 Some(w) => {
-                    self.block_override.number = Some(U256::from_be_bytes(w));
+                    let number = U256::from_be_bytes(w);
+                    self.block_override.number = Some(number);
+                    let mut block = context.block().clone();
+                    block.number = number;
+                    context.set_block(block);
                     ok(Bytes::new())
                 }
                 None => bad_args(),
@@ -344,6 +366,7 @@ impl<CTX: ContextTr> Inspector<CTX> for CheatcodeInspector {
             Cheat::Prank | Cheat::StartPrank => match address_word(data, 0) {
                 Some(who) => {
                     self.prank = Some(who);
+                    self.prank_origin = inputs.caller;
                     self.persistent_prank = spec.cheat == Cheat::StartPrank;
                     ok(Bytes::new())
                 }
@@ -351,9 +374,31 @@ impl<CTX: ContextTr> Inspector<CTX> for CheatcodeInspector {
             },
             Cheat::StopPrank => {
                 self.prank = None;
+                self.prank_origin = self.test_contract;
                 self.persistent_prank = false;
                 ok(Bytes::new())
             }
+            Cheat::Sign => match (word(data, 0), word(data, 1)) {
+                (Some(key), Some(digest)) => {
+                    let Some(signing) = SigningKey::from_bytes((&key).into()).ok() else {
+                        return Some(revert(inputs, "vm.sign: invalid private key"));
+                    };
+                    match signing.sign_prehash_recoverable(&digest) {
+                        Ok((signature, recid)) => {
+                            let bytes = signature.to_bytes();
+                            let mut out = Vec::with_capacity(96);
+                            let mut v = [0u8; 32];
+                            v[31] = recid.to_byte() + 27;
+                            out.extend_from_slice(&v);
+                            out.extend_from_slice(&bytes[..32]);
+                            out.extend_from_slice(&bytes[32..64]);
+                            ok(out.into())
+                        }
+                        Err(_) => Some(revert(inputs, "vm.sign: signing failed")),
+                    }
+                }
+                _ => bad_args(),
+            },
             Cheat::Deal => match (address_word(data, 0), word(data, 1)) {
                 (Some(who), Some(amount)) => {
                     let amount = U256::from_be_bytes(amount);
@@ -441,11 +486,11 @@ pub struct CheatRun {
 /// `setUp`). With `commit == false` nothing is written back, which is how
 /// `invariant_*` functions are evaluated after every fuzzed transaction without
 /// disturbing the sequence under test. The caller is funded for gas either way;
-/// when not committing, the cache entry is restored afterwards.
-// Eight parameters is over clippy's default threshold, but each one is a distinct piece of
-// real call context (db, block, caller, the three parts of the call itself, the target under
-// test, and the commit/dry-run switch) rather than a bundle of related config that could be
-// grouped into a struct without just relocating the long parameter list to a call site.
+/// when not committing, the cache entry is restored afterwards. `gas_limit`
+/// overrides the environment's normal transaction gas limit for harness
+/// deployment and `setUp()`; `None` uses the environment default.
+// Each parameter is a distinct piece of real call context rather than a bundle
+// of related config that could be grouped without just moving the list.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_with_cheatcodes(
     db: &mut CacheDB<ForkDb>,
@@ -456,6 +501,7 @@ pub fn execute_with_cheatcodes(
     value: U256,
     test_contract: Address,
     commit: bool,
+    gas_limit: Option<u64>,
 ) -> Result<CheatRun> {
     let environment = EnvironmentPolicy::resolve_advancing(&db.db, block_env)?;
     let before = db.cache.accounts.get(&caller).cloned();
@@ -469,7 +515,7 @@ pub fn execute_with_cheatcodes(
 
     let tx_env = TxEnv {
         caller,
-        gas_limit: environment.tx_gas_limit,
+        gas_limit: gas_limit.unwrap_or(environment.tx_gas_limit),
         gas_price: environment.tx_gas_price,
         chain_id: Some(environment.chain_id),
         value,
@@ -481,9 +527,19 @@ pub fn execute_with_cheatcodes(
 
     let mut inspector = CheatcodeInspector::new(test_contract);
     let outcome = {
+        let mut cfg = environment.cfg()?;
+        // Foundry test mode disables the EIP-170 runtime code-size limit for
+        // test contracts; large stateful harnesses (a test contract that
+        // deploys a handler with the full protocol bytecode) exceed 24 KiB.
+        cfg.limit_contract_code_size = Some(usize::MAX);
+        if gas_limit.is_some() {
+            // revm's default transaction gas cap is 2^24; harness deployment
+            // needs more when the test artifact carries >150KB of initcode.
+            cfg.tx_gas_limit_cap = Some(200_000_000);
+        }
         let ctx = Context::mainnet()
             .with_db(&mut *db)
-            .with_cfg(environment.cfg()?)
+            .with_cfg(cfg)
             .with_block(environment.block(block_env));
         let mut evm = ctx.build_mainnet_with_inspector(&mut inspector);
         evm.inspect_tx(tx_env)

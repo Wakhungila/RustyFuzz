@@ -21,11 +21,14 @@ the victim contract while ITS OWN outer call hasn't returned) is also dispatched
 that frame's own live, in-progress storage, not a fresh snapshot — see symexec.Exec's `ancestors`
 chain. Use --entry to explore from an account other than --fixture's `target` as the top-level
 transaction (e.g. an attacker contract whose own entry points call into the real target), needed
-whenever the real exploit's entry point isn't the target's own ABI. Anything outside what real
-dispatch covers (an unknown/symbolic target, DELEGATECALL/CALLCODE, the depth cap, or a callee path
-this can't finish) still falls back to the old havoc model (free success bit, free return bytes,
-callee effects not modeled). Not supported (path is dropped and counted as a giveup): tuple/nested-
-array/more-than-two-dynamic-param functions, CREATE, loops past the step cap, symbolic memory
+whenever the real exploit's entry point isn't the target's own ABI. DELEGATECALL and CALLCODE
+dispatch into the callee's code against the caller's own storage thread (proxy fallback ->
+implementation). CREATE and CREATE2 return a fresh constrained 160-bit address but do not execute
+the constructor or deploy code (a later call to that address is havoced). Anything outside what
+real dispatch covers (an unknown/symbolic target, the depth cap, or a callee path this can't
+finish) still falls back to the old havoc model (free success bit, free return bytes, callee
+effects not modeled). Not supported (path is dropped and counted as a giveup): tuple/nested-
+array/more-than-two-dynamic-param functions, loops past the step cap, symbolic memory
 offsets/lengths.
 """
 import argparse, json, os, re, sys

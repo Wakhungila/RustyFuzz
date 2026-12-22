@@ -163,6 +163,10 @@ pub enum SymbolicExpression {
     And(Box<SymbolicExpression>, Box<SymbolicExpression>),
     Or(Box<SymbolicExpression>, Box<SymbolicExpression>),
     Xor(Box<SymbolicExpression>, Box<SymbolicExpression>),
+    /// Solidity mapping slot derivation: `keccak256(abi.encode(key, base_slot))`.
+    Keccak(Box<SymbolicExpression>, Box<SymbolicExpression>),
+    /// Value loaded from storage at the given (possibly symbolic) slot expression.
+    Storage(Box<SymbolicExpression>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]

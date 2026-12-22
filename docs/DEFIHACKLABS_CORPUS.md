@@ -127,3 +127,40 @@ an invariant file to watch, so it was off). This is a tooling baseline, not a
 rediscovery rate. The full 401-incident sweep was not run: at the script's
 default 180 s per incident it is about 20 hours, and the other chains (Base,
 Arbitrum, Polygon, etc.) still have no archive RPC configured.
+
+## Wider sweep (2026-12-22)
+
+Ran 25 resolved incidents per chain on Ethereum mainnet and BSC (the first 25 in
+manifest order), same archive RPC setup, with a larger budget:
+
+```
+python3 scripts/validate_defihacklabs_rediscovery.py --chain mainnet --limit 25 \
+  --duration-secs 45 --max-execs 5000 --auto-symseed-budget-secs 0 \
+  --output benchmarks/results/defihacklabs-rediscovery/mainnet-25
+python3 scripts/validate_defihacklabs_rediscovery.py --chain bsc --limit 25 \
+  --duration-secs 45 --max-execs 5000 --auto-symseed-budget-secs 0 \
+  --output benchmarks/results/defihacklabs-rediscovery/bsc-25
+```
+
+| chain | incidents | exit 0 | duration-limit exit (55) | runner timeout | incidents with a target-matched oracle finding record |
+|---|---|---|---|---|---|
+| Ethereum mainnet | 25 | 21 | 3 | 1 | 6 |
+| BSC | 25 | 25 | 0 | 0 | 0 |
+
+Mainnet target-matched records: JAY (2 UnintendedPanic), TINU (24 Reentrancy),
+Pawnfi (1 UnintendedPanic), Conic02 (1 PriceManipulation), Conic (1 Reentrancy),
+Balancer (12 Reentrancy). "Target-matched" means the finding record's target
+equals the incident's `vulnerable_contract`. These records are the fuzzer's own
+oracle output: they were not replayed with a judge and were not compared with
+the historical exploit transaction. Exit 55 is the LibAFL duration-limit signal
+(`Timeout in fuzz run`), not a crash; those campaigns ran the full 45 s. The
+single runner timeout is `MEVbot_0x28d9_exp` (`mainnet@16157842`), killed at the
+runner's 165 s subprocess timeout with 0 recorded findings. BSC campaigns all
+finished by the 5,000-execution cap (173 s total across 25 cases, max 14.3 s).
+
+Budget and limits: 45 s / 5,000 execs per incident, `--attacker-harness`,
+`--compact-fork-state`, `--deterministic --rng-seed 1`, no ABI, no invariants,
+no symbolic seeding. This sweep does not cover the other 351 resolved incidents
+or the non-mainnet/BSC chains. Results are in the git-ignored
+`benchmarks/results/defihacklabs-rediscovery/{mainnet-25,bsc-25}/measurement.json`;
+no RPC key is stored in the repo.

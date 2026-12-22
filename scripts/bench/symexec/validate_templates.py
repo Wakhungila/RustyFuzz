@@ -58,23 +58,24 @@ def compile_layouts(source, solcjs_dir, cache):
 def run_case(fixture, contract, source, solcjs_dir, scratch, budget, depth, judge, negatives):
     layouts = compile_layouts(source, solcjs_dir, scratch.setdefault('_layouts', {}))
     data = layouts[contract]
+    stem = Path(fixture).stem
     abi_path = scratch['dir'] / f'{contract}.abi.json'
     abi_path.write_text(json.dumps(data['abi']))
-    inv_path = scratch['dir'] / f'{fixture}.invariants.json'
+    inv_path = scratch['dir'] / f'{stem}.invariants.json'
     fx = json.load(open(fixture))
     doc, templates, _ = tmpl.generate(fx, data['abi'], layouts, contract)
     inv_path.write_text(json.dumps(doc, indent=2) + '\n')
     if not doc['invariants']:
         return {'fixture': Path(fixture).stem, 'contract': contract, 'templates': templates, 'generated': 0,
                 'seeds': 0, 'confirmed': 0, 'confirmed_names': [], 'predicates': [], 'ok': False}
-    out = scratch['dir'] / f'seeds_{fixture}'
+    out = scratch['dir'] / f'seeds_{stem}'
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     seed = subprocess.run(
         [sys.executable, str(Path(__file__).resolve().parent / 'symseed.py'),
          '--fixture', str(fixture), '--abi', str(abi_path), '--invariants', str(inv_path),
          '--symbolic-depth', str(depth), '--budget', str(budget), '--out', str(out)],
-        capture_output=True, text=True, timeout=budget + 120)
+        capture_output=True, text=True, timeout=max(budget + 120, 300))
     seeds = len(list(out.glob('*.json')))
     j = subprocess.run(
         [str(judge), '--fixture', str(fixture), '--invariants', str(inv_path), '--inputs', str(out)],
