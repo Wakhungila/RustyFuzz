@@ -37,6 +37,7 @@ pub enum TargetInvariantKind {
     MaxSharePriceIncreaseBps,
     MaxReservePriceMoveBps,
     NoBadDebtIncrease,
+    NoReentrancy,
     RequireAttackerProfitBelow,
     RequireNoAccountingAnomaly,
     Erc4626SharePriceBound,
@@ -219,6 +220,13 @@ impl TargetInvariantManifest {
                     Some(ProtocolSeverity::High),
                 );
             }
+            if summary.behavior.makes_external_call && summary.behavior.writes_storage {
+                self.push_rule(
+                    &format!("bytecode-{selector}-reentrancy"),
+                    TargetInvariantKind::NoReentrancy,
+                    Some(ProtocolSeverity::Critical),
+                );
+            }
             if summary.behavior.uses_caller
                 || summary.behavior.uses_origin
                 || summary.behavior.makes_delegate_call
@@ -310,6 +318,9 @@ impl TargetInvariantManifest {
             }
             TargetInvariantKind::MaxReservePriceMoveBps => report.price_impact_pressure,
             TargetInvariantKind::NoBadDebtIncrease => report.debt_or_collateral_pressure,
+            TargetInvariantKind::NoReentrancy => {
+                report.accounting_anomaly || report.suspicious_value_extraction
+            }
             TargetInvariantKind::RequireAttackerProfitBelow => {
                 report.estimated_profit > U256::from(rule.min_profit.unwrap_or_default())
             }
@@ -376,6 +387,7 @@ fn pack_for_rule(kind: &TargetInvariantKind) -> ProtocolOraclePackKind {
         TargetInvariantKind::NoBadDebtIncrease
         | TargetInvariantKind::LendingHealthFactorNotDecreasedBelowOne
         | TargetInvariantKind::InterestIndexMonotonicAndBounded => ProtocolOraclePackKind::Lending,
+        TargetInvariantKind::NoReentrancy => ProtocolOraclePackKind::Security,
         TargetInvariantKind::CreditedAmountEqualsReceivedAmount => ProtocolOraclePackKind::Erc20,
         TargetInvariantKind::RequireAttackerProfitBelow
         | TargetInvariantKind::RequireNoAccountingAnomaly => ProtocolOraclePackKind::Erc20,
@@ -392,6 +404,7 @@ fn vuln_for_rule(rule: &TargetInvariantRule) -> VulnType {
         | TargetInvariantKind::LendingHealthFactorNotDecreasedBelowOne => {
             VulnType::InvariantViolation("target-specific bad debt invariant".to_string())
         }
+        TargetInvariantKind::NoReentrancy => VulnType::Reentrancy,
         TargetInvariantKind::CreditedAmountEqualsReceivedAmount => VulnType::AccountingDesync,
         TargetInvariantKind::InterestIndexMonotonicAndBounded => VulnType::PrecisionLossExploit,
         TargetInvariantKind::RequireAttackerProfitBelow => VulnType::FlashLoanProfit,
