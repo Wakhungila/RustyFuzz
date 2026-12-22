@@ -235,6 +235,61 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 }
                 None => None,
             };
+
+            let mut invariants_path = invariants.clone();
+            // Turnkey auto-generation of predicate invariants: when no invariant
+            // file was given and a Foundry project is available, run the Satori
+            // ingest + autobind pipeline to derive one from storage layout and
+            // ABI. Best-effort: a failure is logged and the run continues
+            // without predicate invariants rather than aborting.
+            if invariants_path.is_none()
+                && foundry_project.is_some()
+            {
+                let root = std::path::Path::new(foundry_project.as_deref().unwrap());
+                let run_dir = std::env::temp_dir().join(format!(
+                    "rustyfuzz-autoinv-{}",
+                    uuid::Uuid::new_v4()
+                ));
+                if std::fs::create_dir_all(&run_dir).is_ok() {
+                    let target = target_contract
+                        .or_else(|| foundry_bootstrap.as_ref().map(|b| b.state.target));
+                    match (|| -> anyhow::Result<()> {
+                        let project = rusty_fuzz::satori::ingest::project::ingest_project(
+                            root, &run_dir,
+                        )?;
+                        let analysis = rusty_fuzz::satori::analysis::analyze_project(
+                            &project, &run_dir, false, false,
+                        )?;
+                        if let Some(t) = target {
+                            if let Some(file) = rusty_fuzz::satori::analysis::autobind::derive_invariant_file(
+                                &project, &analysis, &t.to_string(),
+                            )? {
+                                if !file.invariants.is_empty() {
+                                    let path = run_dir.join("invariants.json");
+                                    std::fs::write(
+                                        &path,
+                                        serde_json::to_string_pretty(&file)?,
+                                    )?;
+                                    println!(
+                                        "Auto-generated invariants: {} (rules={})",
+                                        path.display(),
+                                        file.invariants.len()
+                                    );
+                                    invariants_path =
+                                        Some(path.to_string_lossy().into_owned());
+                                }
+                            }
+                        }
+                        Ok(())
+                    })() {
+                        Ok(()) => {}
+                        Err(err) => {
+                            eprintln!("auto-invariant generation failed (continuing): {err:#}");
+                        }
+                    }
+                }
+            }
+
             let target_contract = if target_contract.is_none() {
                 if let Some(bootstrap) = foundry_bootstrap.as_ref() {
                     Some(bootstrap.state.target)
@@ -384,7 +439,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 allow_synthetic_fallback: synthetic_fallback_allowed,
                 hardened_defi: hardened_defi_config,
                 target_invariant_manifest: config.target_invariant_manifest.clone(),
-                predicate_invariants: invariants.clone(),
+                predicate_invariants: invariants_path.clone(),
                 abi_path: abi.or(config.target_abi.clone()),
                 max_execs,
                 duration_secs,
