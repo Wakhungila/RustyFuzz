@@ -267,8 +267,26 @@ impl ChainProfile {
                   modeled",
     };
 
+    /// Ink (chain id 57073). OP Stack L2. Cancun instruction set from launch.
+    /// Same caveats as OP Mainnet.
+    pub const INK: ChainProfile = ChainProfile {
+        chain_id: 57_073,
+        name: "ink",
+        schedule: ForkSchedule::ByTimestamp(&[(0, SpecId::CANCUN)]),
+        blobs: BlobPricing::Absent,
+        header: HeaderRequirements {
+            prevrandao: true,
+            excess_blob_gas: false,
+        },
+        min_block: 0,
+        min_timestamp: 0,
+        caveats: "OP Stack L1-fee accounting, the L1Block/GasPriceOracle predeploys and \
+                  deposit transactions are not modeled; Ink-specific precompiles are not \
+                  enabled",
+    };
+
     /// Every profile this build can execute.
-    pub const ALL: [ChainProfile; 8] = [
+    pub const ALL: [ChainProfile; 9] = [
         Self::ETHEREUM_MAINNET,
         Self::BSC,
         Self::POLYGON_POS,
@@ -276,6 +294,7 @@ impl ChainProfile {
         Self::BASE,
         Self::AVALANCHE_C,
         Self::ARBITRUM_ONE,
+        Self::INK,
         Self::ANVIL_LOCAL,
     ];
 
@@ -292,10 +311,11 @@ impl ChainProfile {
             "base" => 8_453,
             "avalanche" | "avax" | "avalanche-c" => 43_114,
             "arbitrum" | "arbitrum-one" | "arb" => 42_161,
+            "ink" => 57_073,
             other => {
                 return Err(format!(
                     "unsupported --chain `{other}`; expected evm, eth, bsc, polygon, optimism, \
-                     base, avalanche or arbitrum"
+                     base, avalanche, arbitrum or ink"
                 ))
             }
         };
@@ -382,6 +402,17 @@ mod tests {
         assert_eq!(profile.name, "ethereum-mainnet");
         assert!(profile.header.prevrandao);
         assert!(profile.header.excess_blob_gas);
+    }
+
+    #[test]
+    fn ink_resolves_without_blob_pricing() {
+        let profile = ChainProfile::for_chain(57_073).expect("ink is supported");
+        assert_eq!(profile.chain_id, 57_073);
+        assert_eq!(profile.name, "ink");
+        assert!(!profile.header.excess_blob_gas);
+        assert!(profile.header.prevrandao);
+        assert_eq!(profile.blob_fraction(1_793_267_791), None);
+        assert_eq!(profile.spec_for(64_217_668, 1_734_500_000), SpecId::CANCUN);
     }
 
     #[test]

@@ -248,11 +248,11 @@ the code, not in the RPC:
    default sender and the cheatcode address, then runs the test constructor
    and `setUp()` against that local in-memory database. It takes no RPC URL or
    fork block argument.
-3. The RPC fork path (`create_fork_db`) requires a `ChainProfile` for the RPC
-   chain id. `ChainProfile::ALL` has no profile for Ink (chain id 57073), so
-   that path refuses Ink even if a foundry branch attempted it. The manifest
-   provenance probe uses `ForkDb::new` directly and can still record Ink block
-   64217668 hash.
+3. The RPC fork path (`create_fork_db`) now has an Ink profile (chain id
+   57073), so it no longer refuses Ink. It still needs fork-backed
+   `--foundry-project` state and fork cheatcode support to run the harness on
+   archive state. The manifest provenance probe uses `ForkDb::new` directly and
+   can still record Ink block 64217668 hash.
 4. `NadoInvariantTest` deploys a complete local system with `MockToken`, a
    test owner, test signer keys and local product parameters in `setUp()`. It
    does not read anything from the Ink deployment at block 64217668, so backing

@@ -173,8 +173,9 @@ scripts/verify-release-artifacts.sh              # if cutting a tagged release
    local state (`fork_setup_status=synthetic`) even when the Ink archive RPC
    and block 64217668 are configured: the `--foundry-project` path always
    builds a `CacheDB` over `ForkDb::empty()` from the local `setUp()` state and
-   ignores `--rpc-url`/`--fork-block`; `create_fork_db` would also refuse Ink
-   (chain id 57073) because `ChainProfile::ALL` has no Ink profile. The
+   ignores `--rpc-url`/`--fork-block`. `ChainProfile::ALL` now includes an
+   Ink profile (chain id 57073), so `create_fork_db` no longer refuses Ink;
+   fork-backed state and cheatcode support remain missing. The
    `NadoInvariantTest` harness deploys its own local system, so it does not
    read archive state. The Forge `invariant_spotBaseConserved` failure
    (2.01e18 vs 2e18 ghost) was a harness bug: Foundry fuzzed the handler's
